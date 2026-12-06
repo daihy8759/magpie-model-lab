@@ -63,9 +63,10 @@ import { createChangelog } from './changelog.mjs';
   let initialized = false, bootstrapping = false;
   let exportedBatch = "", confirmPending = null;
   let connectionNotice = "";
-  let eventController = null, eventCursor = null, lastEventData = 0, plannedShutdown = "";
+  let eventController = null, eventCursor = null, lastEventData = 0, plannedShutdown = "", plannedShutdownAt = 0, shutdownExpired = false;
   let retryTimer = null, retryAttempt = 0, retryImmediately = false, reloadTimer = null;
   const heartbeatTimeout = 45000;
+  const shutdownGrace = 45000;
   const pageHidden = () => document.hidden || document.visibilityState === "hidden";
   const query = new URLSearchParams(location.search);
   let dark = query.get("theme") ? query.get("theme") === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
@@ -1658,6 +1659,7 @@ import { createChangelog } from './changelog.mjs';
           const value = JSON.parse(payload);
           if (type === "shutdown") {
             plannedShutdown = value?.reason === 'restart' ? '服务正在重启，正在重连…' : '服务正在关闭，等待重新连接…';
+            plannedShutdownAt = Date.now(); shutdownExpired = false;
             connectionState("服务计划关闭", plannedShutdown);
             return;
           }
@@ -1671,7 +1673,7 @@ import { createChangelog } from './changelog.mjs';
             const synced = await syncHistory(value, knownIds, signal);
             eventCursor = synced && Number.isSafeInteger(value.cursor) ? value.cursor : null;
             if (signal.aborted) return;
-            plannedShutdown = ""; retryAttempt = 0;
+            plannedShutdown = ""; plannedShutdownAt = 0; shutdownExpired = false; retryAttempt = 0;
             clearTimeout(reloadTimer); reloadTimer = null;
             connectionState("已连接 Magpie");
             if (settingsUI.snapshot().capabilities.memory) settingsUI.invalidate();
@@ -1720,8 +1722,10 @@ import { createChangelog } from './changelog.mjs';
       }
       throw signal.reason || new Error("实时连接已断开，正在重连…");
     } catch (err) {
-      const message = plannedShutdown || (err?.name !== 'TypeError' && err?.message) || "实时连接已断开，正在重连…";
-      connectionState(plannedShutdown ? "服务计划关闭" : "连接中断", message);
+      if (plannedShutdown && !shutdownExpired && Date.now() - plannedShutdownAt >= shutdownGrace) shutdownExpired = true;
+      const message = shutdownExpired ? "本地服务未运行，请确认 Model Lab 插件已启用；正在自动重试…"
+        : plannedShutdown || (err?.name !== 'TypeError' && err?.message) || "实时连接已断开，正在重连…";
+      connectionState(shutdownExpired ? "服务未运行" : plannedShutdown ? "服务计划关闭" : "连接中断", message);
     } finally {
       reader?.cancel().catch(() => {}); reader?.releaseLock(); eventController = null;
       const immediate = retryImmediately; retryImmediately = false;

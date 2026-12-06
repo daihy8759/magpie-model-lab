@@ -39,6 +39,25 @@ test('planned shutdown remains visible across EOF, backoff grows, and returning 
   assert.match(notice(ui), /实时连接已断开/);
 });
 
+test('a shutdown that never reconnects stops claiming a planned restart', async () => {
+  let clock = 1_000_000, attempts = 0;
+  const ui = await uiHarness({ bootstrap: boot, now: () => clock, openEvents: (_path, _options, open) => {
+    attempts++;
+    return attempts === 1 ? open() : Response.json({}, { status: 503 });
+  } });
+  await waitFor(() => online(ui)); hello(ui);
+  ui.event('shutdown', { reason: 'shutdown' }); ui.closeStream();
+  ui.runTimer((await readTimer(ui))[0]);
+  await waitFor(() => /服务正在关闭/.test(notice(ui)));
+
+  clock += 20000; ui.runTimer((await readTimer(ui))[0]);
+  await waitFor(() => /服务正在关闭/.test(notice(ui)));
+
+  clock += 30000; ui.runTimer((await readTimer(ui))[0]);
+  await waitFor(() => /Model Lab 插件已启用/.test(notice(ui)));
+  assert.equal(online(ui), false);
+});
+
 test('a blocked 403 navigation releases its guard and retries SSE again', async () => {
   const navigations = [], paths = [];
   const ui = await uiHarness({ bootstrap: boot, search: '?theme=dark&view=history',
