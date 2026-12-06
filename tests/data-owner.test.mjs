@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile, writeFile, mkdir, rm, symlink, access, readdir, unlink, rmdir } from "node:fs/promises";
+import { readFile, writeFile, mkdir, symlink, access, readdir, unlink, rmdir } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
@@ -62,7 +62,7 @@ async function abandonedOwner(dir, { legacy = false } = {}) {
   return readFile(join(dir, ".data-owner", "owner.json"), "utf8");
 }
 
-test("Windows reclaims a crashed owner and archives its exact marker without changing saved data", { skip: process.platform !== "win32" }, async t => {
+test("reclaims a crashed owner and archives its exact marker without changing saved data", async t => {
   const dir = await temporary(t), saved = '{"status":"completed","content":"keep this result"}';
   await writeFile(join(dir, "saved.json"), saved);
   const before = await abandonedOwner(dir);
@@ -74,7 +74,7 @@ test("Windows reclaims a crashed owner and archives its exact marker without cha
   assert.equal(await readFile(join(dir, "saved.json"), "utf8"), saved);
 });
 
-test("Windows migrates a dead legacy owner but refuses a live legacy writer", { skip: process.platform !== "win32" }, async t => {
+test("migrates a dead legacy owner but refuses a live legacy writer", async t => {
   const dir = await temporary(t), before = await abandonedOwner(dir, { legacy: true });
   await (await acquireDataOwner(dir)).release();
   const archives = (await readdir(dir)).filter(name => name.startsWith(".data-owner.stale-"));
@@ -85,6 +85,28 @@ test("Windows migrates a dead legacy owner but refuses a live legacy writer", { 
   await writeFile(join(dir, ".data-owner", "owner.json"), live);
   await assert.rejects(() => acquireDataOwner(dir), error => error.status === 503);
   assert.equal(await readFile(join(dir, ".data-owner", "owner.json"), "utf8"), live);
+});
+
+test("concurrent stale-lock recovery leaves exactly one live owner and one intact archive", async t => {
+  const dir = await temporary(t), before = await abandonedOwner(dir);
+  const results = await Promise.allSettled(Array.from({ length: 12 }, () => acquireDataOwner(dir)));
+  const owners = results.filter(result => result.status === 'fulfilled').map(result => result.value);
+  t.after(() => Promise.all(owners.map(owner => owner.release())));
+  assert.equal(owners.length, 1);
+  assert.ok(results.filter(result => result.status === 'rejected').every(result => result.reason.status === 503));
+  const names = await readdir(dir);
+  assert.deepEqual(names.sort(), ['.data-owner', `.data-owner.stale-${JSON.parse(before).token}`].sort());
+  assert.equal(await readFile(join(dir, names.find(name => name.includes('.stale-')), 'owner.json'), 'utf8'), before);
+  await assert.rejects(acquireDataOwner(dir), error => error.status === 503);
+});
+
+test('keeps an owner from another hostname even if its PID is absent locally', { skip: process.platform === 'win32' }, async t => {
+  const dir = await temporary(t), original = JSON.parse(await abandonedOwner(dir));
+  const path = join(dir, '.data-owner', 'owner.json');
+  const foreign = JSON.stringify({ ...original, hostname: `${original.hostname}-remote` });
+  await writeFile(path, foreign);
+  await assert.rejects(acquireDataOwner(dir), error => error.status === 503 && error.message.includes('其他主机'));
+  assert.equal(await readFile(path, 'utf8'), foreign);
 });
 
 test("Windows uses the kernel lease rather than a reused PID for its own crashed markers", { skip: process.platform !== "win32" }, async t => {

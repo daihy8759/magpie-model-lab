@@ -33,12 +33,12 @@ export async function confirmClick(ui, control, accept = true) {
 
 class Element {
   constructor(tag = "div") {
-    this.tagName = tag.toUpperCase(); this.children = []; this.handlers = {}; this.attributes = {}; this.dataset = {};
+    this.tagName = tag.toUpperCase(); this.children = []; this.handlers = {}; this.attributes = {}; this.attributeWrites = {}; this.dataset = {};
     this.hidden = false; this.value = ""; this.checked = false; this.disabled = false; this.className = ""; this._textContent = ""; this.textWrites = 0; this.replacements = 0;
     this.clientWidth = 200; this.clientHeight = 120; this.scrollLeft = 0; this.scrollTop = 0;
     if (tag === "iframe") this.contentWindow = {};
     this.style = { setProperty: (name, value) => { this.style[name] = value; } };
-    this.classList = { add: (name) => { this.className += " " + name; }, remove: (name) => { this.className = this.className.replace(name, ""); },
+    this.classList = { add: (name) => { if (!this.className.split(/\s+/).includes(name)) this.className += " " + name; }, remove: (name) => { this.className = this.className.split(/\s+/).filter(value => value !== name).join(" "); },
       toggle: (name, on) => { if (on) this.classList.add(name); else this.classList.remove(name); } };
   }
   get textContent() { return this._textContent; }
@@ -69,7 +69,7 @@ class Element {
     visit(this); return results;
   }
   addEventListener(type, listener) { (this.handlers[type] ||= []).push(listener); }
-  setAttribute(name, value) { this.attributes[name] = value; }
+  setAttribute(name, value) { this.attributes[name] = value; this.attributeWrites[name] = (this.attributeWrites[name] || 0) + 1; }
   getAttribute(name) { return this.attributes[name] ?? null; }
   removeAttribute(name) { delete this.attributes[name]; }
   focus() { this.focused = true; if (this.ownerDocument) this.ownerDocument.activeElement = this; }
@@ -79,7 +79,7 @@ class Element {
   async fire(type, details = {}) { for (const listener of [...(this.handlers[type] || []), this[`on${type}`]].filter(Boolean)) await listener({ preventDefault() {}, target: this, ...details }); }
 }
 
-export async function uiHarness({ bootstrap, detail, create, cleanup, open, openStorage, bank, accounts, exportBatch, saveBatch, gifExport, gifFile, saveGif, copyGif, removeGif, favorites, retests, settings, annotations, retention, writeClipboard, request, intersection = false, trackCollections = false, navigate = () => {}, search = "", viewport = { width: 1024, height: 768 }, token = "test-only-token", now = Date.now, monotonicNow = () => performance.now() }) {
+export async function uiHarness({ bootstrap, detail, create, cleanup, open, openStorage, bank, accounts, exportBatch, saveBatch, gifExport, gifFile, saveGif, copyGif, removeGif, favorites, retests, settings, annotations, retention, writeClipboard, request, openEvents, logError = console.error, intersection = false, trackCollections = false, navigate = () => {}, search = "", viewport = { width: 1024, height: 768 }, token = "test-only-token", now = Date.now, monotonicNow = () => performance.now() }) {
   const source = await readFile(new URL("../ui/favorites.js", import.meta.url), "utf8") + "\n" + (await readFile(new URL("../ui/app.js", import.meta.url), "utf8")).replace(/^import .*;\r?\n/gm, "");
   const html = await readFile(new URL("../ui/index.html", import.meta.url), "utf8");
   const elements = new Map([...html.matchAll(/<([a-z][\w:-]*)\b[^>]*\bid="([^"]+)"[^>]*>/gi)].map(match => {
@@ -94,9 +94,11 @@ export async function uiHarness({ bootstrap, detail, create, cleanup, open, open
     if (field) elements.get(name).value = field[0].match(/\bvalue="([^"]*)"/)?.[1] || "";
   }
   for (const [name, value] of [["history-filter", ""], ["fp-api", "auto"], ["fp-tier", "default"]]) if (elements.has(name)) elements.get(name).value = value;
+  const listeners = {}, documentListeners = {};
   const app = new Element("main"), document = { getElementById: (id) => elements.get(id), createElement: (tag) => Object.assign(new Element(tag), { ownerDocument: document }), createElementNS: (_namespace, tag) => Object.assign(new Element(tag), { ownerDocument: document }),
     querySelector: selector => selector === "main.app" ? app : selector.includes("pelican-token") ? { content: token } : selector === '.view-tab[aria-selected="true"]'
-      ? [...elements].find(([id, element]) => id.endsWith("-tab") && element.getAttribute("aria-selected") === "true")?.[1] : null, documentElement: new Element("html"), activeElement: null };
+      ? [...elements].find(([id, element]) => id.endsWith("-tab") && element.getAttribute("aria-selected") === "true")?.[1] : null, documentElement: new Element("html"), activeElement: null,
+    addEventListener(type, listener) { (documentListeners[type] ||= []).push(listener); } };
   for (const element of [app, document.documentElement, ...elements.values()]) { element.ownerDocument = document; element._connected = true; }
   elements.get("favorite-drawer").append(...["drawer-backdrop", "drawer-back", "drawer-title", "drawer-tools", "drawer-close", "drawer-content", "drawer-status", "drawer-footer"].map(id => elements.get(id)));
   elements.get("confirm-dialog").append(...["confirm-title", "confirm-message", "confirm-cancel", "confirm-accept"].map(id => elements.get(id)));
@@ -104,11 +106,12 @@ export async function uiHarness({ bootstrap, detail, create, cleanup, open, open
   app.append(tabs); tabs.append(...["current", "fingerprint", "candy", "favorites", "history"].map(name => elements.get(`${name}-tab`)));
   let controller;
   const makeWire = () => new ReadableStream({ start(stream) { controller = stream; } });
-  const event = (name, data) => controller.enqueue(new TextEncoder().encode(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`));
+  const rawEvent = value => controller.enqueue(new TextEncoder().encode(value));
+  const event = (name, data) => rawEvent(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
   const fetch = async (path, options = {}) => {
     if (request) return request(path, options);
     if (path === "api/bootstrap") return Response.json(bootstrap);
-    if (path === "api/events") return new Response(makeWire());
+    if (/^api\/events(?:\?|$)/.test(path)) return openEvents ? openEvents(path, options, () => new Response(makeWire())) : new Response(makeWire());
     if (path.startsWith("api/settings")) return Response.json(await settings(path, options));
     if (path === "api/runs/annotations") return Response.json(await annotations(JSON.parse(options.body)));
     if (path === "api/retention/preview") return Response.json(await retention(path, options));
@@ -134,7 +137,6 @@ export async function uiHarness({ bootstrap, detail, create, cleanup, open, open
     if (path.startsWith("api/runs/")) return Response.json(await detail(path.split("/")[2]));
     throw new Error("Unexpected UI request: " + path);
   };
-  const listeners = {};
   const frames = new Map(); let nextFrame = 0;
   const observed = new Set();
   const intersections = new Map();
@@ -157,7 +159,8 @@ export async function uiHarness({ bootstrap, detail, create, cleanup, open, open
     static createObjectURL() { const value = `blob:fixture/${createdObjectUrls.length + 1}`; createdObjectUrls.push(value); return value; }
     static revokeObjectURL(value) { revokedObjectUrls.push(value); }
   }
-  const timers = new Map(), intervals = new Map(); let nextTimer = 0;
+  const timers = new Map(), timerDelays = new Map(), intervals = new Map(); let nextTimer = 0;
+  const clearTimeout = id => { timers.delete(id); timerDelays.delete(id); };
   const parent = {};
   const location = { search, replace: navigate }, history = { replaceState(_state, _title, url) { location.search = new URL(url, "http://fixture.local/").search; } };
   class TestDate extends Date {
@@ -167,13 +170,14 @@ export async function uiHarness({ bootstrap, detail, create, cleanup, open, open
   runInNewContext(source, { Date: TestDate, performance: { now: monotonicNow }, crypto: webcrypto, URL: TestURL, Blob, document, fetch, window, parent, history, structuredClone, batchKey, historyBatches, historyTime, recentTestBatches, renderDailyHistory, createBatchRetest, openRetestDrawer, failureInfo, requestDiagnosticReport, API_LABELS, resolveApi, apiSelectionText, createResultInsights, createSettingsUI, mergeProgress, createRuntimeClock, createRunProgressView, createAccountTargets, createExperimentControls, repeatedResultGroups, createPresetManager, generationTimeoutFromSeconds, createRunNotes, createLabTools, createChangelog, targetLabel, normalizeTarget, readGrade, suiteCatalog, historyMatches, AbortController,
     ...(trackCollections ? { Map: TestMap, Set: TestSet } : {}),
     navigator: { clipboard: { writeText: writeClipboard || (async value => copied.push(value)) } }, location, matchMedia: () => ({ matches: false }), CSS: { supports: () => true },
-    URLSearchParams, Response, TextDecoder, ResizeObserver, ...(intersection ? { IntersectionObserver } : {}), innerWidth: viewport.width, innerHeight: viewport.height, setInterval(callback, delay) { intervals.set(callback, delay); }, setTimeout(callback) { timers.set(++nextTimer, callback); return nextTimer; }, clearTimeout(id) { timers.delete(id); },
+    URLSearchParams, Response, TextDecoder, ResizeObserver, ...(intersection ? { IntersectionObserver } : {}), innerWidth: viewport.width, innerHeight: viewport.height, setInterval(callback, delay) { intervals.set(callback, delay); }, setTimeout(callback, delay) { timers.set(++nextTimer, callback); timerDelays.set(nextTimer, delay); return nextTimer; }, clearTimeout,
     requestAnimationFrame(listener) { frames.set(++nextFrame, listener); return nextFrame; }, cancelAnimationFrame(id) { frames.delete(id); },
-    addEventListener(type, listener) { (listeners[type] ||= []).push(listener); }, console });
+    addEventListener(type, listener) { (listeners[type] ||= []).push(listener); }, console: { ...console, error: logError } });
   const dispatch = (type, value) => { for (const listener of listeners[type] || []) listener(value); };
-  return { elements, document, event, observed, copied, createdObjectUrls, revokedObjectUrls, trackedMaps, trackedSets, parent, location, window, closeStream() { controller.close(); }, timers, runTimer(id) { const callback = timers.get(id); timers.delete(id); callback?.(); }, intersect(element, visible) { intersections.get(element)?.([{ target: element, isIntersecting: visible }]); }, pendingFrames: () => frames.size,
+  return { elements, document, event, rawEvent, observed, copied, createdObjectUrls, revokedObjectUrls, trackedMaps, trackedSets, parent, location, window, closeStream() { controller.close(); }, timers, timerDelays, runTimer(id) { const callback = timers.get(id); clearTimeout(id); callback?.(); }, intersect(element, visible) { intersections.get(element)?.([{ target: element, isIntersecting: visible }]); }, pendingFrames: () => frames.size,
     flushFrames() { const pending = [...frames.values()]; frames.clear(); for (const listener of pending) listener(); },
-    dispatch, tickIntervals() { for (const callback of intervals.keys()) callback(); }, message(value) { dispatch("message", value); }, descendants(element, tag) {
+    dispatch, setHidden(hidden) { document.hidden = hidden; document.visibilityState = hidden ? 'hidden' : 'visible'; for (const listener of documentListeners.visibilitychange || []) listener(); },
+    tickIntervals() { for (const callback of intervals.keys()) callback(); }, message(value) { dispatch("message", value); }, descendants(element, tag) {
     const out = [];
     const visit = (item) => { if (!tag || item.tagName === tag.toUpperCase()) out.push(item); for (const child of item.children) visit(child); };
     visit(element); return out;

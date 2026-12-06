@@ -41,7 +41,7 @@ import { createChangelog } from './changelog.mjs';
   const states = { queued: "排队中", running: "生成中", completed: "已完成", invalid: "非完整 HTML", truncated: "输出截断", cancelled: "已取消", error: "生成失败", interrupted: "已中断" };
   const sampleStates = { queued: "排队中", waiting: "等待响应", streaming: "采样中", complete: "已完成", truncated: "已截取", failed: "失败", cancelled: "已取消" };
   const active = (run) => ["queued", "running"].includes(run.status);
-  let defaults = "", activeView = "current", batchCleanup = false, openDataDir = false, cleaning = false, streaming = false, reconnecting = false, renderFrame = null;
+  let defaults = "", activeView = "current", batchCleanup = false, openDataDir = false, cleaning = false, renderFrame = null;
   let executionView = "current", creating = false, addingFavorites = false, fingerprintAvailable = false, batchCancel = false, batchExport = false, retestAvailable = false, bankUpdating = false, cachedAccounts = [], accountsLoaded = false, accountsLoading = false;
   const concurrencyDrafts = { current: "2", fingerprint: "3", candy: "3" };
   const rememberedEfforts = { pelican: {}, candy: {}, fingerprint: {} };
@@ -63,6 +63,10 @@ import { createChangelog } from './changelog.mjs';
   let initialized = false, bootstrapping = false;
   let exportedBatch = "", confirmPending = null;
   let connectionNotice = "";
+  let eventController = null, eventCursor = null, lastEventData = 0, plannedShutdown = "";
+  let retryTimer = null, retryAttempt = 0, retryImmediately = false, reloadTimer = null;
+  const heartbeatTimeout = 45000;
+  const pageHidden = () => document.hidden || document.visibilityState === "hidden";
   const query = new URLSearchParams(location.search);
   let dark = query.get("theme") ? query.get("theme") === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
   const setTheme = () => { document.documentElement.dataset.theme = dark ? "dark" : "light"; };
@@ -139,8 +143,8 @@ import { createChangelog } from './changelog.mjs';
   async function request(path, options = {}) {
     const response = await fetch(path, { ...options, headers: { ...options.headers, "x-pelican-token": token } });
     if (response.status === 403 && (await response.clone().json().catch(() => ({}))).reload) {
-      if (!reconnecting) {
-        reconnecting = true;
+      if (reloadTimer === null) {
+        reloadTimer = setTimeout(() => { reloadTimer = null; scheduleReconnect(); }, 5000);
         const params = new URLSearchParams(location.search);
         if (views.current.ids[0]) params.set("run", views.current.ids[0]); else params.delete("run");
         const historyRun = views.history.visibleIds?.[0] || views.history.ids[0];
@@ -151,7 +155,7 @@ import { createChangelog } from './changelog.mjs';
         params.set("view", activeView);
         params.set("theme", dark ? "dark" : "light");
         // The host's opaque sandbox can navigate to the UI, but cannot read its token through fetch.
-        location.replace(`./?${params}`);
+        try { location.replace(`./?${params}`); } catch {}
       }
       throw new Error("正在重新连接插件…");
     }
@@ -203,17 +207,26 @@ import { createChangelog } from './changelog.mjs';
   function applyAnnotation(value, updateHistory = true) {
     if (!value || !Number.isSafeInteger(value.revision) || value.revision < 0 || !value.runId || removed.has(value.runId)) return;
     annotationRevision = Math.max(annotationRevision, value.revision);
-    if (value.revision < (annotationRevisions.get(value.runId) ?? -1)) return;
+    const previousRevision = annotationRevisions.get(value.runId) ?? -1;
+    if (value.revision < previousRevision) return;
+    const previous = annotationByRun.get(value.runId), annotation = value.annotation;
+    const localRevision = value.runRevision ?? annotation?.revision ?? 0;
+    const changed = localRevision !== (annotationLocalRevisions.get(value.runId) ?? 0) ||
+      Boolean(previous?.protected) !== Boolean(annotation?.protected) || (previous?.note || '') !== (annotation?.note || '');
     annotationRevisions.set(value.runId, value.revision);
-    annotationLocalRevisions.set(value.runId, value.runRevision ?? value.annotation?.revision ?? 0);
+    annotationLocalRevisions.set(value.runId, localRevision);
     if (value.annotation && (value.annotation.protected || value.annotation.note)) annotationByRun.set(value.runId, value.annotation); else annotationByRun.delete(value.runId);
-    if (resultDetail?.id === value.runId) renderResultDetail();
-    if (updateHistory) renderHistory();
+    if (changed && updateHistory) {
+      if (resultDetail?.id === value.runId) renderResultDetail();
+      renderHistory();
+    }
+    return changed;
   }
   function applyAnnotationProjection(value) {
     if (!value || !Array.isArray(value.scopeRunIds)) return;
-    for (const runId of value.scopeRunIds) applyAnnotation({ revision: value.revision, runId, runRevision: value.runRevisions?.[runId] ?? value.byRunId?.[runId]?.revision ?? 0, annotation: value.byRunId?.[runId] || null }, false);
-    renderHistory();
+    let changed = false;
+    for (const runId of value.scopeRunIds) if (applyAnnotation({ revision: value.revision, runId, runRevision: value.runRevisions?.[runId] ?? value.byRunId?.[runId]?.revision ?? 0, annotation: value.byRunId?.[runId] || null }, false)) changed = true;
+    return changed;
   }
 
   function openLocalSettings() {
@@ -615,7 +628,8 @@ import { createChangelog } from './changelog.mjs';
     const view = views[name];
     $(view.empty).hidden = view.ids.length > 0;
     $(view.note).textContent = view.ids.length ? `${new Set(view.ids.map(id => runs.get(id)?.model)).size} 个模型 · ${view.ids.length} 份结果` : "";
-    if (view.recentIds && view.ids.length) $(view.note).textContent = `${batchWhen(runs.get(view.ids[0]).createdAt)} · ${$(view.note).textContent}`;
+    const createdAt = runs.get(view.ids[0])?.createdAt;
+    if (view.recentIds && createdAt) $(view.note).textContent = `${batchWhen(createdAt)} · ${$(view.note).textContent}`;
     $(view.cancel).hidden = !view.ids.some(id => active(runs.get(id) || {}));
     if (name === "history") {
       $("history-detail").hidden = !view.ids.length;
@@ -754,18 +768,24 @@ import { createChangelog } from './changelog.mjs';
     if (incoming.fingerprint?.samples) value.fingerprint = { ...incoming.fingerprint, samples: incoming.fingerprint.samples.map(sampleProgress) };
     return value;
   }
-  function updateRun(value, updateHistory = true) {
-    if (removed.has(value.id)) return;
+  function updateRun(value, updateHistory = true, syncRuns = null) {
+    if (!value?.id || removed.has(value.id)) return;
     const prior = runs.get(value.id) || {};
     if (prior.status && value.status === "queued" && prior.status !== "queued") return;
     if (prior.status && !active(prior) && ["queued", "running"].includes(value.status)) return;
     const changed = Object.hasOwn(value, "status") && value.status !== prior.status;
     if (value.kind === "fingerprint" && Number.isFinite(value.revision) && Number.isFinite(prior.revision) && value.revision < prior.revision) return;
+    if (syncRuns && prior.id && Object.entries(value).every(([key, item]) => key === 'runtimeTiming' || item === prior[key] ||
+      item && typeof item === 'object' && JSON.stringify(item) === JSON.stringify(prior[key]))) {
+      if (value.runtimeTiming) runtimeClock.observe(prior, value.runtimeTiming);
+      return;
+    }
     const historyChanged = !prior.id || ["status", "batchId", "roundId", "scheduledAt", "createdAt", "model", "modelName", "source", "kind"].some(key => Object.hasOwn(value, key) && value[key] !== prior[key]);
     value = mergeRunProgress(prior, value); Object.assign(prior, value); runtimeClock.observe(prior, value.runtimeTiming);
     if (!active(prior)) delete prior.runtimeTiming;
     if (changed && !active(prior)) { prior.loaded = false; prior.loadError = ""; }
     runs.set(value.id, prior);
+    if (syncRuns) { syncRuns.add(value.id); return; }
     const addedToViews = [];
     for (const [name, view] of Object.entries(views)) {
       if ((name === 'history' ? historyKeys.get(prior.id) : batchKey(prior)) === view.batchId && (name === "history" || name === "favorites" || (prior.kind || "pelican") === (name === "current" ? "pelican" : name)) && !view.ids.includes(value.id)) {
@@ -785,7 +805,8 @@ import { createChangelog } from './changelog.mjs';
     if (card) { if (card.zone) { previewObserver?.unobserve(card.zone); visibilityObserver?.unobserve(card.zone); } card.root.remove(); cards.delete(key); }
   }
 
-  function removeRuns(ids, protectLateUpdates = true) {
+  function removeRuns(ids, protectLateUpdates = true, updateHistory = true) {
+    if (!ids.length) return;
     const affectsExport = exportedBatch && ids.some(id => historyKeys.get(id) === exportedBatch);
     if (resultDetail && ids.includes(resultDetail.id)) favoritesUI.closeDrawer();
     for (const id of ids) {
@@ -808,9 +829,9 @@ import { createChangelog } from './changelog.mjs';
       }
       refreshView(name);
     }
-    renderHistory(); favoritesUI.render();
+    if (updateHistory) { renderHistory(); favoritesUI.render(); }
     if (affectsExport && exportedBatch) favoritesUI.closeDrawer();
-    if (ids.length) favoritesUI.refresh();
+    if (updateHistory) favoritesUI.refresh();
   }
 
   function clearHistorySelection(updateList = true) {
@@ -1075,6 +1096,10 @@ import { createChangelog } from './changelog.mjs';
   }, { rootMargin: "120px" });
   const visibleCard = card => card.view === activeView && document.visibilityState !== "hidden" && card.inViewport !== false;
   document.addEventListener?.("visibilitychange", () => {
+    if (!pageHidden()) {
+      checkEventHeartbeat();
+      if (!eventController) scheduleReconnect(true);
+    } else if (retryTimer !== null) scheduleReconnect(false, true);
     refreshCatalogIfDue();
     for (const card of [...cards.values()]) renderCard(card.id, card.view);
     resultDetail?.progressView?.update();
@@ -1436,13 +1461,14 @@ import { createChangelog } from './changelog.mjs';
       // A detail snapshot may have been captured before later streaming chunks arrived.
       for (const [field, count] of run.kind === "fingerprint" ? [] : [["content", "contentChars"], ["reasoning", "reasoningChars"]]) {
         if (typeof detail[field] !== "string") continue;
-        const previous = run[field] || "", total = run[count] || previous.length;
+        const endField = `${field}End`, previous = run[field] || "", previousEnd = run[endField] ?? previous.length;
         const snapshotLength = detail[field].length;
-        if (active(detail) && total > snapshotLength) {
-          const suffixStart = total - previous.length;
-          detail[field] += previous.slice(Math.max(0, snapshotLength - suffixStart));
-          detail[count] = total;
-        } else detail[count] = snapshotLength;
+        if (active(detail) && previousEnd > snapshotLength) {
+          const suffixStart = previousEnd - previous.length;
+          if (suffixStart <= snapshotLength) detail[field] += previous.slice(snapshotLength - suffixStart);
+        }
+        detail[endField] = detail[field].length;
+        detail[count] = Math.max(detail[endField], active(detail) ? run[count] || 0 : 0);
       }
       const merged = mergeRunProgress(run, detail); Object.assign(run, merged, { loaded: true, loading: false, loadError: "" }); runtimeClock.observe(run, detail.runtimeTiming);
       if (!active(run)) delete run.runtimeTiming;
@@ -1500,77 +1526,207 @@ import { createChangelog } from './changelog.mjs';
     else { card.placeholder.append(node("strong", "", states[run.status])); }
   }
 
+  function scheduleReconnect(immediate = false, reschedule = false) {
+    if (eventController || bootstrapping || reloadTimer !== null) return;
+    if (retryTimer !== null && !immediate && !reschedule) return;
+    clearTimeout(retryTimer);
+    if (immediate) {
+      retryTimer = null;
+      if (initialized) events(); else bootstrap();
+      return;
+    }
+    if (!reschedule) retryAttempt++;
+    const base = Math.min(25000, 1800 * 2 ** Math.max(0, retryAttempt - 1));
+    const delay = Math.min(pageHidden() ? 60000 : 30000, (pageHidden() ? Math.max(12000, base * 3) : base) * (0.85 + Math.random() * 0.3));
+    retryTimer = setTimeout(() => { retryTimer = null; if (initialized) events(); else bootstrap(); }, delay);
+  }
+
+  function checkEventHeartbeat() {
+    if (!eventController || Date.now() - lastEventData < heartbeatTimeout) return;
+    retryImmediately = !pageHidden();
+    eventController.abort(new Error("实时连接心跳超时，正在重连…"));
+  }
+  setInterval(checkEventHeartbeat, 5000);
+
+  function connectionState(label, message = "") {
+    const connection = $("connection");
+    connection.setAttribute("aria-label", label); connection.title = label;
+    connection.classList.toggle("online", !message);
+    if (message) {
+      connectionNotice = message; notice(message);
+      progressConnected = false; resultDetail?.progressView?.update();
+    } else {
+      if (connectionNotice && $("notice").textContent === connectionNotice) notice("");
+      connectionNotice = "";
+      progressConnected = true;
+    }
+  }
+
+  async function syncHistory(value, knownIds, signal) {
+    const changedRuns = new Set();
+    let changedAnnotations = false, removedRuns = false, valid = true;
+    const remove = (ids, protect) => {
+      if (!Array.isArray(ids) || !ids.length) return;
+      removeRuns(ids, protect, false); removedRuns = true;
+    };
+    if (Array.isArray(value.runs)) {
+      const liveIds = new Set(value.runs.map(run => run?.id));
+      for (const id of removed) if (!liveIds.has(id)) removed.delete(id);
+      remove([...knownIds].filter(id => !liveIds.has(id) && runs.has(id)), false);
+    }
+    let handled = 0;
+    for (const change of value.changes || []) {
+      try {
+        if (change.type === 'run') updateRun(change.run, false, changedRuns);
+        if (change.type === 'removed') remove(change.ids, true);
+        if (change.type === 'annotation' && applyAnnotation(change, false)) changedAnnotations = true;
+      } catch (error) { valid = false; console.error('[pelican-bench] SSE replay', error); }
+      if (++handled % 128 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+      if (signal.aborted) break;
+    }
+    for (const run of value.runs || value.activeRuns || []) {
+      if (signal.aborted) break;
+      try { updateRun(run, false, changedRuns); }
+      catch (error) { valid = false; console.error('[pelican-bench] SSE snapshot run', error); }
+      if (++handled % 128 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    if (!signal.aborted && applyAnnotationProjection(value.annotations)) changedAnnotations = true;
+    if (changedRuns.size || changedAnnotations || removedRuns) {
+      renderHistory();
+      for (const name of ['current', 'fingerprint', 'candy']) {
+        const view = views[name];
+        if (!view.batchId) continue;
+        if ([...changedRuns].some(id => !view.ids.includes(id) && runs.has(id) && batchKey(runs.get(id)) === view.batchId)) showBatch(view.batchId, name, false);
+        else refreshView(name);
+      }
+      for (const id of changedRuns) {
+        if (runs.has(id) && (resultDetail?.id === id || Object.values(views).some(view => view.ids.includes(id) || view.recentIds?.includes(id)))) scheduleRender(id);
+      }
+      if (changedAnnotations && resultDetail) renderResultDetail();
+      favoritesUI.render();
+    }
+    return valid && !signal.aborted;
+  }
+
+  function applyStreamDelta(value) {
+    const run = runs.get(value?.id);
+    if (!run || !active(run)) return;
+    if (value.progress) run.progress = mergeProgress(run.progress, value.progress);
+    if (value.runtimeTiming) runtimeClock.observe(run, value.runtimeTiming);
+    let missingText = false;
+    for (const [field, count] of [["content", "contentChars"], ["reasoning", "reasoningChars"]]) {
+      const endField = `${field}End`, chunk = value[field] || "", total = value[count];
+      const previous = run[field] || "", previousEnd = run[endField] ?? previous.length;
+      if (!Number.isFinite(total)) {
+        if (chunk) { run[field] = previous + chunk; run[endField] = previousEnd + chunk.length; }
+        continue;
+      }
+      run[count] = Math.max(run[count] || 0, total);
+      if (total <= previousEnd) continue;
+      const unseen = total - previousEnd;
+      if (unseen > chunk.length) {
+        missingText = true;
+        if (chunk) { run[field] = chunk; run[endField] = total; }
+      } else {
+        run[field] = previous + chunk.slice(-unseen);
+        run[endField] = total;
+      }
+    }
+    if (value.firstContentMs != null) run.firstContentMs = value.firstContentMs;
+    if (value.tokens && (value.usageRevision || 0) >= (run.usageRevision || 0)) {
+      run.tokens = value.tokens; run.usage = value.usage; run.usageRevision = value.usageRevision || 0;
+    }
+    if (missingText && resultDetail?.id === run.id) { run.loaded = false; loadDetail(run.id); }
+    scheduleRender(run.id);
+  }
+
   async function events() {
-    if (streaming) return; streaming = true;
+    if (eventController) return;
+    const controller = new AbortController(); eventController = controller; lastEventData = Date.now();
+    const { signal } = controller;
     let buffer = "", eventName = "message", data = [], reader;
     const knownIds = new Set(runs.keys());
     try {
-      const response = await request("api/events");
-      if (!response.ok) throw new Error("实时连接失效，请重新打开页面");
-      if (connectionNotice && $("notice").textContent === connectionNotice) notice(""); connectionNotice = "";
-      $("connection").setAttribute("aria-label", "已连接 Magpie"); $("connection").title = "已连接 Magpie"; $("connection").classList.add("online");
+      const response = await request(eventCursor === null ? 'api/events' : `api/events?cursor=${eventCursor}`, { signal });
+      if (!response.ok || !response.body) throw new Error("实时连接失效，正在重连…");
+      if (!plannedShutdown) connectionState("已连接 Magpie");
       reader = response.body.getReader(); const decoder = new TextDecoder();
-      const receive = () => {
-        if (!data.length) return;
-        const value = JSON.parse(data.join("\n"));
-        if (eventName === "hello") {
-          progressConnected = true;
-          const liveIds = new Set(value.runs.map(run => run.id));
-          for (const id of removed) if (!liveIds.has(id)) removed.delete(id);
-          removeRuns([...knownIds].filter(id => !liveIds.has(id)), false);
-          for (const run of value.runs) updateRun(run, false); renderHistory();
-          applyAnnotationProjection(value.annotations);
-          if (settingsUI.snapshot().capabilities.memory) settingsUI.invalidate();
-          const current = runs.get(resultDetail?.id); if (current && active(current)) { current.loaded = false; loadDetail(current.id); }
-          favoritesUI.refresh();
-        }
-        if (eventName === "run") { updateRun(value.run); if (value.run.source === "automatic" && !active(value.run)) favoritesUI.refresh(); }
-        if (eventName === "removed") removeRuns(value.ids, true);
-        if (eventName === "favorites") favoritesUI.refresh();
-        if (eventName === "annotation") applyAnnotation(value);
-        if (eventName === "settings_changed" && settingsUI.snapshot().capabilities.memory) settingsUI.invalidate();
-        if (eventName === "schedule-error") notice(value.error);
-        if (eventName === "gif-progress" && resultDetail?.id === value.runId && resultDetail.gif.busy && resultDetail.gif.controller) {
-          const stages = { prepare: "正在检查临时 GIF", "browser-start": "正在启动渲染浏览器", "browser-connect": "正在连接渲染浏览器", "page-load": "正在加载动画", "first-paint": "正在准备首帧", capture: `正在渲染 GIF 帧 ${value.frame}/${value.frames}`, palette: "正在计算 GIF 调色板", encode: "正在编码 GIF", retention: "正在存放临时 GIF", complete: "GIF 已生成，正在加载预览" };
-          if (stages[value.stage]) text(resultDetail.gifState, `${value.attempt > 1 ? "正在重新尝试 · " : ""}${stages[value.stage]}…`);
-        }
-        if (eventName === 'queue-error') notice(value.error);
-        if (eventName === "delta") {
-          const run = runs.get(value.id);
-          if (run && active(run)) {
-            if (value.progress) run.progress = mergeProgress(run.progress, value.progress);
-            if (value.runtimeTiming) runtimeClock.observe(run, value.runtimeTiming);
-            for (const [field, count] of [["content", "contentChars"], ["reasoning", "reasoningChars"]]) {
-              const chunk = value[field] || "", total = value[count];
-              // A detail snapshot can already contain this chunk when the SSE message arrives late.
-              if (!Number.isFinite(total)) run[field] = (run[field] || "") + chunk;
-              else if (total > (run[count] || 0)) {
-                const unseen = Math.min(chunk.length, total - (run[count] || 0));
-                if (unseen) run[field] = (run[field] || "") + chunk.slice(-unseen);
-                run[count] = total;
-              }
-            }
-            if (value.firstContentMs != null) run.firstContentMs = value.firstContentMs;
-            if (value.tokens && (value.usageRevision || 0) >= (run.usageRevision || 0)) {
-              run.tokens = value.tokens; run.usage = value.usage; run.usageRevision = value.usageRevision || 0;
-            }
-            scheduleRender(run.id);
+      signal.addEventListener('abort', () => reader.cancel().catch(() => {}), { once: true });
+      if (signal.aborted) throw signal.reason;
+      const receive = async (type, payload) => {
+        try {
+          const value = JSON.parse(payload);
+          if (type === "shutdown") {
+            plannedShutdown = value?.reason === 'restart' ? '服务正在重启，正在重连…' : '服务正在关闭，等待重新连接…';
+            connectionState("服务计划关闭", plannedShutdown);
+            return;
           }
+          if (type === 'resync') {
+            retryImmediately = !pageHidden();
+            controller.abort(new Error("正在同步实时数据…"));
+            return;
+          }
+          if (type === "hello" || type === "snapshot") {
+            if (value.snapshot) { eventCursor = null; return; }
+            const synced = await syncHistory(value, knownIds, signal);
+            eventCursor = synced && Number.isSafeInteger(value.cursor) ? value.cursor : null;
+            if (signal.aborted) return;
+            plannedShutdown = ""; retryAttempt = 0;
+            clearTimeout(reloadTimer); reloadTimer = null;
+            connectionState("已连接 Magpie");
+            if (settingsUI.snapshot().capabilities.memory) settingsUI.invalidate();
+            const current = runs.get(resultDetail?.id);
+            if (current && active(current)) { current.loaded = false; loadDetail(current.id); }
+            favoritesUI.refresh();
+            return;
+          }
+          if (type === "run" && value?.run?.id) { updateRun(value.run); if (value.run.source === "automatic" && !active(value.run)) favoritesUI.refresh(); }
+          if (type === "removed" && Array.isArray(value?.ids)) removeRuns(value.ids, true);
+          if (type === "favorites") favoritesUI.refresh();
+          if (type === "annotation") applyAnnotation(value);
+          if (type === "settings_changed" && settingsUI.snapshot().capabilities.memory) settingsUI.invalidate();
+          if (['schedule-error', 'queue-error'].includes(type) && value?.error) notice(value.error);
+          if (type === "gif-progress" && resultDetail?.id === value?.runId && resultDetail?.gif?.busy && resultDetail.gif.controller) {
+            const stages = { prepare: "正在检查临时 GIF", "browser-start": "正在启动渲染浏览器", "browser-connect": "正在连接渲染浏览器", "page-load": "正在加载动画", "first-paint": "正在准备首帧", capture: `正在渲染 GIF 帧 ${value.frame}/${value.frames}`, palette: "正在计算 GIF 调色板", encode: "正在编码 GIF", retention: "正在存放临时 GIF", complete: "GIF 已生成，正在加载预览" };
+            if (stages[value.stage]) text(resultDetail.gifState, `${value.attempt > 1 ? "正在重新尝试 · " : ""}${stages[value.stage]}…`);
+          }
+          if (type === "delta") applyStreamDelta(value);
+          if (Number.isSafeInteger(value?.cursor) && eventCursor !== null) {
+            eventCursor = value.cursor === eventCursor + 1 ? value.cursor : null;
+          }
+        } catch (error) {
+          if (['hello', 'snapshot', 'run', 'removed', 'annotation'].includes(type)) eventCursor = null;
+          console.error(`[pelican-bench] SSE ${type}`, error);
         }
       };
       for (;;) {
-        const { done, value } = await reader.read(); if (done) break;
-        buffer += decoder.decode(value, { stream: true }); let end;
-        while ((end = buffer.indexOf("\n")) >= 0) {
-          const line = buffer.slice(0, end).replace(/\r$/, ""); buffer = buffer.slice(end + 1);
-          if (!line) { receive(); eventName = "message"; data = []; }
+        const { done, value } = await reader.read(); if (done || signal.aborted) break;
+        lastEventData = Date.now();
+        const chunk = decoder.decode(value, { stream: true });
+        let offset = 0, end;
+        while ((end = chunk.indexOf("\n", offset)) >= 0) {
+          const line = (buffer + chunk.slice(offset, end)).replace(/\r$/, "");
+          buffer = ""; offset = end + 1;
+          if (!line) {
+            if (data.length) await receive(eventName, data.join("\n"));
+            eventName = "message"; data = [];
+            if (signal.aborted) break;
+          }
           else if (line.startsWith("event:")) eventName = line.slice(6).trim();
           else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
         }
+        if (signal.aborted) break;
+        buffer += chunk.slice(offset);
       }
-      throw new Error("实时连接已断开，正在重连…");
-    } catch (err) { progressConnected = false; resultDetail?.progressView?.update(); $("connection").setAttribute("aria-label", "连接中断"); $("connection").title = "连接中断"; $("connection").classList.remove("online"); connectionNotice = err.message; notice(connectionNotice); }
-    finally { await reader?.cancel().catch(() => {}); reader?.releaseLock(); streaming = false; if (!reconnecting) setTimeout(events, 2500); }
+      throw signal.reason || new Error("实时连接已断开，正在重连…");
+    } catch (err) {
+      const message = plannedShutdown || (err?.name !== 'TypeError' && err?.message) || "实时连接已断开，正在重连…";
+      connectionState(plannedShutdown ? "服务计划关闭" : "连接中断", message);
+    } finally {
+      reader?.cancel().catch(() => {}); reader?.releaseLock(); eventController = null;
+      const immediate = retryImmediately; retryImmediately = false;
+      scheduleReconnect(immediate);
+    }
   }
 
   function mountFavoriteRuns(ids, targets = new Map()) {
@@ -1802,7 +1958,7 @@ import { createChangelog } from './changelog.mjs';
   const catalogInterval = 5 * 60 * 1000;
   let nextCatalogRefresh = Infinity, nextBankStatus = Infinity, bankStatusLoading = false;
   function refreshCatalogIfDue() {
-    if (!initialized || bootstrapping || reconnecting || document.visibilityState === 'hidden') return;
+    if (!initialized || bootstrapping || reloadTimer !== null || pageHidden()) return;
     if (fingerprintAvailable && !bankStatusLoading && Date.now() >= nextBankStatus) {
       nextBankStatus = Date.now() + catalogInterval; bankStatusLoading = true;
       api("api/fingerprint/bank").then(renderBank).catch(() => {}).finally(() => { bankStatusLoading = false; });
@@ -1894,9 +2050,11 @@ import { createChangelog } from './changelog.mjs';
 
   async function bootstrap() {
     if (bootstrapping) return; bootstrapping = true; notice("");
+    clearTimeout(retryTimer); retryTimer = null;
     $("connection").setAttribute("aria-label", "正在连接"); $("connection").title = "正在连接";
     try {
     const boot = await api("api/bootstrap"); initialized = true;
+    eventCursor = Number.isSafeInteger(boot.cursor) ? boot.cursor : null;
     notesAvailable = boot.notesAvailable === true; $('history-search-row').hidden = !notesAvailable; $('history-tools').hidden = !notesAvailable; accountTargets.load(boot.accountsAvailable); labTools.load(boot); $('fp-pin-row').hidden = accountTargets.supported;
     cleanupPaused = boot.cleanupPaused === true; annotationsAvailable = boot.annotationsAvailable === true; annotationsError = boot.annotationsError || ""; applyAnnotationProjection(boot.annotations);
     defaults = boot.defaultPrompt; if (!boot.settingsCapabilities?.memory) $("prompt").value = defaults;
@@ -1934,8 +2092,8 @@ import { createChangelog } from './changelog.mjs';
     events();
     } catch (err) {
       initialized = false; updateSettings(); notice(err.message); $("connection").setAttribute("aria-label", "连接失败"); $("connection").title = "连接失败";
-      if (!reconnecting) $("notice").append(button("重试连接", bootstrap, "quiet retry-connection"));
-    } finally { bootstrapping = false; }
+      if (reloadTimer === null) $("notice").append(button("重试连接", bootstrap, "quiet retry-connection"));
+    } finally { bootstrapping = false; if (!initialized) scheduleReconnect(); }
   }
   bootstrap();
 })();
