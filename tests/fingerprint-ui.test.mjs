@@ -17,6 +17,13 @@ const buttons = (ui, container) => ui.descendants(ui.elements.get(container), "b
 const exportControl = (ui, batchId) => buttons(ui, "history-list").find(item => item.dataset.icon === "export" && item.parent.parent.dataset.batchId === batchId);
 const exportSource = ui => ui.descendants(ui.elements.get("drawer-content"), "textarea")[0];
 const exportCopy = ui => buttons(ui, "drawer-tools").find(item => item.textContent === "复制 JSON");
+const openFingerprintDrawer = async ui => {
+  await waitFor(() => buttons(ui, "fingerprint-results").length);
+  const disclose = buttons(ui, "fingerprint-results").find(item => item.attributes["aria-label"] === "指纹详情");
+  assert.ok(disclose);
+  await disclose.fire("click");
+  return ui.elements.get("drawer-content");
+};
 
 test("long fingerprint candidates and families remain available on hover and update with new results", async () => {
   const prediction = "Very long reference model candidate with a full experimental version", family = "Very long model family name";
@@ -28,6 +35,130 @@ test("long fingerprint candidates and families remain available on hover and upd
   ui.event("run", { run: { ...saved, revision: 6, fingerprint: { ...saved.fingerprint, prediction: "New candidate", family: "New family" } } });
   await waitFor(() => candidate.textContent === "New candidate");
   assert.equal(candidate.title, "New candidate"); assert.equal(familyName.title, "New family");
+});
+
+test("fingerprint details lead with the ranked candidates and real sample cards before a collapsed raw sample view", async () => {
+  const samples = [319, 318, 317].map((count, index) => ({
+    state: "complete", count, expected_count: 319, text: "17, 320, 29", raw_text: `17, 320, 29 · 采样 ${index + 1}`,
+    provenance: index === 0 ? { model: "workbuddy/deepseek-v4.1-flash", requestedModel: "workbuddy/requested", verified: true }
+      : index === 1 ? { requestedModel: "workbuddy/requested-only", verified: true } : { verified: true },
+  }));
+  const analysis = { decision: "scored", prediction: "workbuddy/deepseek-v4.1-flash", prediction_name: "DeepSeek V4.1 Flash", probability: .954,
+    family_prediction_name: "DeepSeek", results: [
+      { model: "workbuddy/deepseek-v4.1-flash", display_name: "DeepSeek V4.1 Flash", score: 1.24, probability: .954 },
+      { model: "workbuddy/deepseek-v4-pro", display_name: "DeepSeek V4 Pro", score: 1.12, probability: .046 },
+      { model: "workbuddy/deepseek-r1", display_name: "DeepSeek R1", score: .91, probability: 0 },
+      { model: "workbuddy/qwen-max", display_name: "Qwen Max", score: .72, probability: .0004 },
+      { model: "workbuddy/gpt-5", display_name: "GPT-5", score: .44, probability: 0 },
+    ] };
+  const saved = { ...fingerprint, model: "fixture/chat", fingerprint: { ...fingerprint.fingerprint, completed: 3, valid: 3, family: "DeepSeek", probability: .954,
+    samples: samples.map(sample => ({ state: sample.state, count: sample.count, expectedCount: sample.expected_count })) } };
+  const ui = await uiHarness({ bootstrap: boot([saved]), detail: () => ({ ...saved, analysis, samples, challenges: [0, 1, 2].map(() => ({ expected_count: 319 })), bank: { builtAt: "fixture-bank", sha256: "a".repeat(64) } }) });
+  const drawer = await openFingerprintDrawer(ui);
+  await waitFor(() => ui.descendants(drawer).some(item => item.textContent === "workbuddy/deepseek-v4.1-flash"));
+
+  const overview = drawer.children.find(item => item.className === "fingerprint-overview");
+  const detailsNode = ui.descendants(drawer, "details").find(item => item.className === "fingerprint-sample-details");
+  assert.ok(overview); assert.ok(detailsNode);
+  assert.deepEqual(overview.children.map(item => item.className), ["fingerprint-ranking", "fingerprint-summary", "fingerprint-samples", "fingerprint-sample-details"], "Sample details must immediately follow the sample cards inside the overview");
+  assert.equal(Boolean(detailsNode.open), false);
+  assert.equal(detailsNode.children[0].textContent, "样本详情");
+  const source = ui.descendants(detailsNode, "pre")[0];
+  assert.ok(source); assert.equal(source.parent.parent, detailsNode);
+  assert.ok(source.textContent.includes("17, 320, 29"));
+
+  assert.ok(ui.descendants(drawer).some(item => item.textContent === "候选排名"));
+  assert.equal(ui.descendants(drawer).find(item => item.className === "fingerprint-ranking-scope").textContent, "参考库内概率");
+  const rows = ui.descendants(drawer).filter(item => item.className === "ranking-row");
+  assert.equal(rows.length, 5);
+  const nameOf = row => row.children[1].children[0].children[0].textContent;
+  const valueOf = row => row.children[1].children[0].children[1].textContent;
+  const fillOf = row => row.children[1].children[1].children[0];
+  assert.deepEqual(rows.map(nameOf), ["DeepSeek V4.1 Flash", "DeepSeek V4 Pro", "DeepSeek R1", "Qwen Max", "GPT-5"]);
+  assert.deepEqual(rows.slice(0, 3).map(valueOf), ["95.4%", "4.6%", "0.0%"]);
+  assert.equal(fillOf(rows[0]).style.width, "95.4%");
+  assert.equal(fillOf(rows[2]).style.width, "0%", "A real zero probability must keep an empty track");
+
+  const summary = ui.descendants(drawer).find(item => item.className === "fingerprint-summary");
+  assert.ok(summary.textContent.includes("有效样本 3/3"));
+  assert.ok(summary.textContent.includes("家族 DeepSeek"));
+  assert.ok(summary.textContent.includes("库外模型也可能得到相近候选"));
+
+  const cards = ui.descendants(drawer).filter(item => item.className === "fingerprint-sample-card");
+  assert.equal(cards.length, 3);
+  for (const [index, card] of cards.entries()) {
+    assert.equal(card.children[0].children[0].textContent, `采样 ${index + 1}`);
+    assert.equal(card.children[0].children[1].textContent, "完成");
+    assert.equal(card.children[0].children[1].dataset.tone, "success");
+    assert.equal(card.children[1].children[0].textContent, String(samples[index].count));
+    assert.equal(card.children[1].children[1].textContent, "/ 319");
+  }
+  assert.equal(cards[0].children[2].textContent, "workbuddy/deepseek-v4.1-flash");
+  assert.equal(cards[1].children[2].textContent, "workbuddy/requested-only");
+  assert.equal(cards[2].children[2].textContent, "fixture/chat");
+
+  const analysisTab = ui.descendants(detailsNode, "button").find(item => item.textContent === "评分");
+  assert.ok(analysisTab);
+  detailsNode.open = true; await analysisTab.fire("click");
+  assert.match(source.textContent, /"decision": "scored"/);
+  const copy = buttons(ui, "drawer-tools").find(item => item.textContent === "复制评分");
+  assert.ok(copy); await copy.fire("click");
+  assert.equal(JSON.parse(ui.copied.at(-1)).decision, "scored");
+});
+
+test("fingerprint details distinguish missing probabilities from scored rankings and keep failed samples explicit", async () => {
+  const samples = [
+    { state: "complete", count: 300, expected_count: 319, raw_text: "17, 300, 29", text: "17, 300, 29", provenance: { verified: true } },
+    { state: "failed", count: 0, expected_count: 319, raw_text: "", text: "", error: "采样接口返回 429", provenance: { verified: false } },
+    { state: "failed", count: 0, expected_count: 319, raw_text: "", text: "", error: "采样超时", provenance: { verified: false } },
+  ];
+  const analysis = { decision: "partial", probability: null, family_prediction_name: "DeepSeek", results: [
+    { model: "workbuddy/partial-a", display_name: "Partial Candidate A", score: .44 },
+    { model: "workbuddy/partial-b", display_name: "Partial Candidate B", score: .21 },
+  ] };
+  const saved = { ...fingerprint, fingerprint: { ...fingerprint.fingerprint, completed: 3, valid: 1, family: "DeepSeek", probability: null,
+    samples: samples.map(sample => ({ state: sample.state, count: sample.count, expectedCount: sample.expected_count })) } };
+  const ui = await uiHarness({ bootstrap: boot([saved]), detail: () => ({ ...saved, analysis, samples, challenges: [0, 1, 2].map(() => ({ expected_count: 319 })), bank: { builtAt: "fixture-bank", sha256: "a".repeat(64) } }) });
+  const drawer = await openFingerprintDrawer(ui);
+  await waitFor(() => ui.descendants(drawer).some(item => item.textContent.includes("采样超时")));
+
+  const rows = ui.descendants(drawer).filter(item => item.className === "ranking-row");
+  assert.equal(rows.length, 2);
+  assert.equal(ui.descendants(drawer).find(item => item.className === "fingerprint-ranking-scope").textContent, "参考库分数");
+  assert.deepEqual(rows.map(row => row.children[1].children[0].children[1].textContent), ["分数 0.44", "分数 0.21"]);
+  assert.equal(rows.every(row => row.dataset.probability === "unavailable"), true);
+  assert.equal(rows.every(row => row.children[1].children[1].children.length === 0), true, "Missing probabilities must not draw a fill");
+
+  const summary = ui.descendants(drawer).find(item => item.className === "fingerprint-summary");
+  assert.ok(summary.textContent.includes("有效样本 1/3"));
+  assert.ok(summary.textContent.includes("本次未生成库内概率，候选按分数展示"));
+
+  const cards = ui.descendants(drawer).filter(item => item.className === "fingerprint-sample-card");
+  assert.equal(cards[1].children[0].children[1].textContent, "失败");
+  assert.equal(cards[1].children[0].children[1].dataset.tone, "error");
+  assert.equal(cards[1].children[1].children[0].textContent, "0");
+  assert.ok(ui.descendants(drawer).some(item => item.textContent.includes("采样接口返回 429")));
+  assert.ok(ui.descendants(drawer).some(item => item.textContent.includes("采样超时")));
+});
+
+test("fingerprint details keep an explicit no-probability empty state when candidates have no scores", async () => {
+  const analysis = { decision: "partial", probability: null, family_prediction_name: "DeepSeek", results: [
+    { model: "workbuddy/partial-a", display_name: "Partial Candidate A" },
+  ] };
+  const saved = { ...fingerprint, fingerprint: { ...fingerprint.fingerprint, completed: 3, valid: 1, family: "DeepSeek", probability: null } };
+  const ui = await uiHarness({ bootstrap: boot([saved]), detail: () => ({ ...saved, analysis, samples: [], challenges: [0, 1, 2].map(() => ({ expected_count: 319 })), bank: { builtAt: "fixture-bank", sha256: "a".repeat(64) } }) });
+  const drawer = await openFingerprintDrawer(ui);
+  await waitFor(() => ui.descendants(drawer).some(item => item.textContent === "Partial Candidate A"));
+
+  const rows = ui.descendants(drawer).filter(item => item.className === "ranking-row");
+  assert.equal(rows.length, 1);
+  assert.equal(ui.descendants(drawer).find(item => item.className === "fingerprint-ranking-scope").textContent, "参考库分数");
+  assert.equal(rows[0].children[1].children[0].children[1].textContent, "无概率");
+  assert.equal(rows[0].dataset.probability, "unavailable");
+  assert.equal(rows[0].children[1].children[1].children.length, 0);
+  const summary = ui.descendants(drawer).find(item => item.className === "fingerprint-summary");
+  assert.ok(summary.textContent.includes("有效样本 1/3"));
+  assert.ok(summary.textContent.includes("本次没有库内概率；"));
 });
 
 test("each mode preserves its concurrency while history disables generation", async () => {

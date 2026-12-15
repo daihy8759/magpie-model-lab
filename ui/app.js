@@ -1158,7 +1158,7 @@ import { createChangelog } from './changelog.mjs';
     detail.copy = button(detail.copyLabel.get(detail.mode), async () => {
       const { mode, copyText } = detail; if (!copyText) return;
       try { await navigator.clipboard.writeText(copyText); if (resultDetail === detail && detail.mode === mode) text(detail.copy, "已复制"); }
-      catch { if (resultDetail === detail && detail.mode === mode) { detail.fallback.hidden = false; detail.fallback.value = copyText; detail.fallback.focus(); detail.fallback.select(); } }
+      catch { if (resultDetail === detail && detail.mode === mode) { if (detail.sampleDetails) detail.sampleDetails.open = true; detail.fallback.hidden = false; detail.fallback.value = copyText; detail.fallback.focus(); detail.fallback.select(); } }
     }, "primary");
     if (kind === "pelican") wireGIF(detail);
     $("drawer-tools").append(detail.copy);
@@ -1166,7 +1166,7 @@ import { createChangelog } from './changelog.mjs';
       const value = runs.get(id); if (!value?.loaded) return;
       const report = JSON.stringify(requestDiagnosticReport(value), null, 2);
       try { await navigator.clipboard.writeText(report); if (resultDetail === detail) text(detail.copyDiagnostic, '诊断已复制'); }
-      catch { if (resultDetail === detail) { detail.fallback.hidden = false; detail.fallback.value = report; detail.fallback.focus(); detail.fallback.select(); } }
+      catch { if (resultDetail === detail) { if (detail.sampleDetails) detail.sampleDetails.open = true; detail.fallback.hidden = false; detail.fallback.value = report; detail.fallback.focus(); detail.fallback.select(); } }
     });
     $('drawer-tools').append(detail.copyDiagnostic);
     detail.fallback = node("textarea", "source-view"); detail.fallback.readOnly = true; detail.fallback.hidden = true; detail.fallback.setAttribute("aria-label", "请手动复制");
@@ -1174,7 +1174,26 @@ import { createChangelog } from './changelog.mjs';
     detail.stats = makeStats(detail, kind === "fingerprint" ? "首次响应" : "首次正文");
     detail.parameters = node("p", "help detail-evidence"); detail.file = node("p", "path");
     detail.insights = createResultInsights(document, { onSource: openSourceRecord, timeZone: historyTimeZone });
-    content.append(node("h3", "detail-name", name), metadata, detail.usage, detail.insights.root, tabs);
+    if (kind === "fingerprint") {
+      detail.ranking = node("div", "fingerprint-ranking");
+      const heading = node("div", "fingerprint-ranking-head");
+      detail.rankingScope = node("span", "fingerprint-ranking-scope", "参考库内概率");
+      heading.append(node("h4", "fingerprint-ranking-title", "候选排名"), detail.rankingScope);
+      detail.rankingRows = node("div", "fingerprint-ranking-rows");
+      detail.ranking.append(heading, detail.rankingRows);
+      detail.fingerprintNote = node("p", "fingerprint-summary");
+      detail.sampleGrid = node("div", "fingerprint-samples");
+      detail.fingerprintOverview = node("section", "fingerprint-overview");
+      detail.sampleDetails = node("details", "fingerprint-sample-details");
+      detail.sampleDetails.append(node("summary", "", "样本详情"));
+      detail.sampleDetailsBody = node("div", "fingerprint-sample-details-body");
+      detail.sampleDetails.append(detail.sampleDetailsBody);
+      detail.fingerprintOverview.append(detail.ranking, detail.fingerprintNote, detail.sampleGrid, detail.sampleDetails);
+    }
+    content.append(node("h3", "detail-name", name), metadata);
+    if (kind === "fingerprint") content.append(detail.fingerprintOverview);
+    content.append(detail.usage, detail.insights.root);
+    if (kind !== "fingerprint") content.append(tabs);
     if (detail.gifPanel) content.append(detail.gifPanel);
     detail.progressView = createRunProgressView(document, { readState: () => {
       const current = runs.get(id); return current ? { run: current, timings: runtimeClock.read(current), noticesEnabled: settingsUI.snapshot().progressNotice.enabled, connected: progressConnected } : null;
@@ -1212,11 +1231,15 @@ import { createChangelog } from './changelog.mjs';
       detail.headline = node("div", "record-headline"); detail.answer = node("strong"); detail.verdict = node("span");
       detail.headline.append(detail.answer, detail.verdict); content.append(detail.headline);
     }
-    content.append(detail.source, detail.fallback);
-    if (!fromError) content.append(failure || message);
     detail.retry = button("重试读取", () => { run.loadError = ""; return renderResultDetail(); });
-    content.append(detail.retry);
-    if (kind === "fingerprint") { detail.ranking = node("div", "fingerprint-ranking"); content.append(detail.ranking); }
+    if (kind === "fingerprint") {
+      detail.sampleDetailsBody.append(tabs, detail.source, detail.fallback);
+      content.append(detail.message, detail.retry);
+    } else {
+      content.append(detail.source, detail.fallback);
+      if (!fromError) content.append(failure || message);
+      content.append(detail.retry);
+    }
     if (notesAvailable) { detail.notes = notesUI.open(id); content.append(detail.notes.root); }
     content.append(detail.stats, detail.parameters, detail.file);
     if (!card && kind === "candy") {
@@ -1365,6 +1388,86 @@ import { createChangelog } from './changelog.mjs';
     };
   }
 
+  const fingerprintSampleLabels = { complete: "完成", truncated: "已截取", failed: "失败", cancelled: "已取消", waiting: "等待响应", streaming: "采样中", queued: "排队中" };
+  const fingerprintSampleTones = { complete: "success", truncated: "warning", failed: "error", cancelled: "muted", waiting: "accent", streaming: "accent", queued: "muted" };
+
+  function fingerprintSamples(run) {
+    const info = run.fingerprint || {};
+    const live = Array.isArray(info.samples) ? info.samples : [];
+    const full = Array.isArray(run.samples) ? run.samples : [];
+    const total = Math.max(live.length, full.length, Array.isArray(run.challenges) ? run.challenges.length : 0) || 3;
+    return Array.from({ length: total }, (_, index) => ({ ...(full[index] || {}), ...(live[index] || {}) }));
+  }
+
+  function fingerprintExpectedCount(sample, index, run) {
+    const value = [sample?.expected_count, sample?.expectedCount, run.challenges?.[index]?.expected_count].find(Number.isFinite);
+    return Number.isFinite(value) ? value : null;
+  }
+
+  function fingerprintRoute(sample, run) {
+    const provenance = sample?.provenance || {};
+    return [provenance.model, provenance.requestedModel, run.model].find(value => typeof value === "string" && value.trim()) || "路由未知";
+  }
+
+  function renderFingerprintOverview(detail, run) {
+    const info = run.fingerprint || {};
+    const results = Array.isArray(run.analysis?.results) ? run.analysis.results.slice(0, 5) : [];
+    const hasProbability = results.some(item => Number.isFinite(item.probability));
+    text(detail.rankingScope, hasProbability ? "参考库内概率" : "参考库分数");
+    detail.rankingRows.replaceChildren();
+    if (results.length) {
+      for (const [index, item] of results.entries()) {
+        const row = node("div", "ranking-row"), rank = node("span", "ranking-rank", String(index + 1));
+        const body = node("div", "ranking-body"), line = node("div", "ranking-line");
+        const name = node("span", "ranking-name", item.display_name || item.model || "未命名候选");
+        name.title = item.model || name.textContent;
+        const probability = Number.isFinite(item.probability) ? item.probability : null, score = Number.isFinite(item.score) ? item.score : null;
+        const percent = probability == null ? null : Math.max(0, Math.min(100, Number((probability * 100).toFixed(1))));
+        const value = node("span", probability == null ? "ranking-value ranking-value-empty" : "ranking-value");
+        text(value, percent == null ? score == null ? "无概率" : `分数 ${score.toFixed(2)}` : `${percent.toFixed(1)}%`);
+        if (probability == null) {
+          row.dataset.probability = "unavailable";
+          value.title = score == null ? "此候选没有库内概率或分数" : "此候选没有库内概率；分数仅用于参考库内排序";
+        } else row.dataset.probability = "available";
+        const track = node("div", "ranking-track");
+        if (percent != null) {
+          const fill = node("span", "ranking-fill");
+          fill.style.width = `${percent}%`;
+          track.append(fill);
+        }
+        line.append(name, value); body.append(line, track); row.append(rank, body);
+        row.setAttribute("aria-label", `${index + 1}. ${name.textContent} ${value.textContent}`);
+        detail.rankingRows.append(row);
+      }
+    } else detail.rankingRows.append(node("p", "fingerprint-empty", run.analysis ? "本次没有可用的参考库候选。" : "暂无评分结果。"));
+
+    const samples = fingerprintSamples(run), totalSamples = samples.length;
+    const valid = Number.isFinite(info.valid) ? info.valid : samples.filter(sample => ["complete", "truncated"].includes(sample?.state)).length;
+    const family = typeof info.family === "string" && info.family ? info.family : run.analysis?.family_prediction_name || "";
+    const probability = Number.isFinite(info.probability) ? info.probability : Number.isFinite(run.analysis?.probability) ? run.analysis.probability : null;
+    const hasScore = results.some(item => Number.isFinite(item.score));
+    const summary = [`有效样本 ${valid}/${totalSamples}`, family ? `家族 ${family}` : ""].filter(Boolean).join(" · ");
+    const probabilityNote = probability == null ? !run.analysis ? "" : hasScore ? "本次未生成库内概率，候选按分数展示；" : "本次没有库内概率；" : "";
+    text(detail.fingerprintNote, `${summary}。${probabilityNote}概率仅在参考库候选之间分配，库外模型也可能得到相近候选。`);
+
+    detail.sampleGrid.replaceChildren();
+    for (let index = 0; index < totalSamples; index++) {
+      const sample = samples[index] || {}, state = sample.state || "queued", expected = fingerprintExpectedCount(sample, index, run);
+      const card = node("article", "fingerprint-sample-card"); card.dataset.state = state;
+      const stateLabel = fingerprintSampleLabels[state] || sampleStates[state] || "状态不可用";
+      const head = node("div", "fingerprint-sample-head"), badge = node("span", "fingerprint-sample-state", stateLabel);
+      badge.dataset.tone = fingerprintSampleTones[state] || "muted";
+      const counts = node("div", "fingerprint-sample-count");
+      counts.append(node("strong", "fingerprint-sample-value", Number.isFinite(sample.count) ? sample.count.toLocaleString("en-US") : "—"),
+        node("span", "fingerprint-sample-expected", `/ ${expected == null ? "—" : expected.toLocaleString("en-US")}`));
+      const route = node("span", "fingerprint-sample-route", fingerprintRoute(sample, run)); route.title = route.textContent;
+      const label = `采样 ${index + 1}：${Number.isFinite(sample.count) ? sample.count : "—"}/${expected ?? "—"} · ${stateLabel}`;
+      card.setAttribute("aria-label", label);
+      head.append(node("span", "fingerprint-sample-title", `采样 ${index + 1}`), badge);
+      card.append(head, counts, route); detail.sampleGrid.append(card);
+    }
+  }
+
   function renderResultDetail() {
     const detail = resultDetail, run = runs.get(detail?.id); if (!run) return;
     const { mode, kind, card, preview } = detail;
@@ -1399,12 +1502,9 @@ import { createChangelog } from './changelog.mjs';
       const info = run.fingerprint || {};
       output = mode === "route" ? JSON.stringify((run.samples || []).map(sample => sample.provenance || {}), null, 2) : mode === "analysis" ? (run.analysis ? JSON.stringify(run.analysis, null, 2) : "") :
         (run.samples || []).map((sample, index) => `采样 ${index + 1} · ${sample.count ?? "—"}/${sample.expected_count ?? run.challenges?.[index]?.expected_count ?? "—"} · ${sampleStates[sample.state] || "状态不可用"}\n${sample.raw_text || "暂无回答"}${sample.error ? "\n" + sample.error : ""}`).join("\n\n");
-      if (run.analysis !== detail.renderedAnalysis) {
-        detail.renderedAnalysis = run.analysis; detail.ranking.replaceChildren();
-        for (const [index, item] of (run.analysis?.results || []).slice(0, 5).entries()) { const row = node("div", "ranking-row"), name = item.display_name || item.model || "未命名候选"; row.title = item.model || name;
-          row.append(node("span", "", `${index + 1}. ${name}`), node("span", "", Number.isFinite(item.probability) ? `${(item.probability * 100).toFixed(1)}%` : Number.isFinite(item.score) ? `分数 ${item.score.toFixed(2)}` : "—")); detail.ranking.append(row); }
-      }
-      const probability = info.probability == null ? "概率不可用" : `库内概率 ${(info.probability * 100).toFixed(1)}%`;
+      renderFingerprintOverview(detail, run);
+      const probabilityValue = Number.isFinite(info.probability) ? info.probability : Number.isFinite(run.analysis?.probability) ? run.analysis.probability : null;
+      const probability = probabilityValue == null ? "无库内概率" : `库内概率 ${(probabilityValue * 100).toFixed(1)}%`;
       text(detail.parameters, `${parameters} · ${run.api || "自动接口"}\n${probability} · ${info.verified ? "路由已核实" : "路由未核实"}\n参考库 ${run.bank?.builtAt || "—"}\n${run.bank?.sha256 || ""}\n候选仅供参考库内比较，不能证明模型身份。`);
       text(detail.file, run.files?.samples || run.files?.metadata);
     } else {
