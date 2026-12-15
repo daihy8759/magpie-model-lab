@@ -564,6 +564,46 @@ import { createChangelog } from './changelog.mjs';
     finally { deleting.delete(batchId); renderHistory(); cleanupControls(); }
   }
 
+  function detailNotice(detail, message, tone = "error") {
+    if (resultDetail === detail && !$("favorite-drawer").hidden) {
+      const target = $("drawer-status");
+      text(target, message); target.hidden = !message; target.dataset.tone = tone;
+    } else if (message) notice(message);
+  }
+
+  async function deleteRun(detail) {
+    if (!detail?.delete || detail.delete.disabled || resultDetail !== detail) return;
+    const initial = runs.get(detail.id);
+    if (!initial || !batchCleanup || cleanupPaused || cleaning || deleting.size || active(initial)) return;
+    if (!await confirmAction("删除这条记录", "只删除当前记录及其文件，不影响同批次其他记录。", "删除此记录")) return;
+    const run = runs.get(detail.id);
+    if (!run || resultDetail !== detail || !batchCleanup || cleanupPaused || cleaning || deleting.size || active(run)) return;
+    deleting.add(detail.id); cleanupControls(); renderHistory();
+    detailNotice(detail, "正在删除当前记录和文件…", "note");
+    try {
+      const outcome = await api("api/runs/cleanup", { method: "POST", body: JSON.stringify({ mode: "run", runId: detail.id }) });
+      const removed = Array.isArray(outcome.removed) ? outcome.removed : [];
+      if (removed.includes(detail.id)) {
+        removeRuns(removed);
+        notice("已删除当前记录及文件" + (outcome.annotationErrors?.length ? "；孤立注释回收失败，记录文件的删除已完成" : ""));
+      } else if (outcome.skippedProtected > 0) {
+        detailNotice(detail, "此记录受保护，未删除。请先解除记录保护后再试。", "note");
+      } else if (outcome.skippedActive > 0) {
+        detailNotice(detail, "这条记录仍在进行中，未删除。请结束后再试。", "error");
+      } else if (outcome.errors?.length) {
+        detailNotice(detail, `删除失败：${outcome.errors[0]?.error || "未知错误"}`, "error");
+      } else {
+        detailNotice(detail, "未删除这条记录，请刷新后重试。", "error");
+      }
+    } catch (err) {
+      detailNotice(detail, `删除失败：${err.message}`, "error");
+    } finally {
+      deleting.delete(detail.id);
+      cleanupControls();
+      renderHistory();
+    }
+  }
+
   function setView(name) {
     closeCalendar();
     if ((resultDetail || exportedBatch) && name !== activeView) favoritesUI.closeDrawer();
@@ -612,7 +652,28 @@ import { createChangelog } from './changelog.mjs';
       view.retest?.setBusy(creating);
       for (const entry of view.recentItems?.values() || []) entry.retest.setBusy(creating);
     }
-    if (resultDetail) resultDetail.retest.disabled = creating || active(runs.get(resultDetail.id) || {});
+    syncResultDetailActions();
+  }
+
+  function syncResultDetailActions() {
+    if (!resultDetail) return;
+    const detail = resultDetail, run = runs.get(detail.id);
+    if (!run) return;
+    detail.retest.disabled = creating || active(run);
+    detail.retest.title = active(run) ? "测试结束后可按原条件复测" : "读取本条原条件，核对后重新测试";
+    if (detail.delete) {
+      const deletingThis = deleting.has(detail.id);
+      const reason = deletingThis ? "正在删除这条记录…"
+        : !batchCleanup ? "重新开启插件后可删除单条记录"
+        : cleanupPaused ? "清理已暂停"
+        : active(run) ? "测试结束后可删除这条记录"
+        : cleaning ? "正在清理记录…"
+        : deleting.size ? "正在删除记录…" : "";
+      detail.delete.disabled = Boolean(reason);
+      detail.delete.setAttribute("aria-busy", String(deletingThis));
+      text(detail.delete, deletingThis ? "删除中…" : "删除此记录");
+      detail.delete.title = reason || "只删除当前这条记录及其文件，不影响同批次其他记录";
+    }
   }
 
   function updateApiHelp() {
@@ -999,9 +1060,11 @@ import { createChangelog } from './changelog.mjs';
     const header = node("div", "card-header"), model = node("div", "card-model");
     const title = node("h3"), provider = node("p", "card-provider"); model.append(title, provider); header.append(model);
     const card = { id, view, root, title, provider, cancelling: false };
-    card.zone = node("div", "fingerprint-zone"); card.caption = node("span", "fingerprint-caption"); card.prediction = node("strong", "fingerprint-prediction"); card.family = node("span", "fingerprint-family");
+    card.zone = node("div", "fingerprint-zone"); card.caption = node("span", "fingerprint-caption"); card.candidateNote = node("span", "fingerprint-candidate-note");
+    card.candidateNote.hidden = true; card.captionRow = node("div", "fingerprint-caption-row"); card.captionRow.append(card.caption, card.candidateNote);
+    card.prediction = node("strong", "fingerprint-prediction"); card.family = node("span", "fingerprint-family");
     const dots = node("div", "sample-dots"); card.dots = [0, 1, 2].map(index => { const dot = node("span", "sample-dot"); dot.setAttribute("aria-label", `采样 ${index + 1}`); dots.append(dot); return dot; });
-    card.zone.append(card.caption, card.prediction, card.family, dots);
+    card.zone.append(card.captionRow, card.prediction, card.family, dots);
     card.badge = node("span", "badge");
     card.cancel = iconButton("close", "取消指纹检测", async () => {
       if (card.cancelling || !active(runs.get(id) || {})) return;
@@ -1013,6 +1076,38 @@ import { createChangelog } from './changelog.mjs';
     const controls = node("div", "card-actions"), footer = node("div", "card-footer"); controls.append(card.cancel, card.disclose); footer.append(card.badge, controls);
     card.usage = makeUsage(); root.append(header, card.zone, card.usage, footer);
     cards.set(`${view}:${id}`, card); $(views[view].results).append(root); return card;
+  }
+
+  const candidateNoteText = "参考库候选 · 名称不同";
+  const candidateNoteTitle = "最接近的参考库候选与本次受测模型名称不同；这只是名称差异，候选仅供参考库比较，不代表身份鉴定。";
+  function comparableFingerprintName(value) {
+    return value.normalize("NFKC").trim().toLowerCase().replace(/(?:\s*[·|•]\s*)[^·|•]*$/u, " ").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  }
+  function fingerprintNameVariants(value) {
+    const variants = new Set();
+    if (typeof value !== "string" || !value.trim()) return variants;
+    const add = text => { const normalized = comparableFingerprintName(text); if (normalized) variants.add(normalized); };
+    add(value);
+    const slash = value.lastIndexOf("/");
+    if (slash >= 0 && slash < value.length - 1) add(value.slice(slash + 1));
+    for (const separator of ["·", "|", "•"]) {
+      const index = value.lastIndexOf(separator);
+      if (index > 0) add(value.slice(0, index));
+    }
+    return variants;
+  }
+  function fingerprintCandidate(run) {
+    const top = Array.isArray(run.analysis?.results) ? run.analysis.results[0] : null;
+    return [run.fingerprint?.prediction, top?.display_name, top?.model].find(value => typeof value === "string" && value.trim()) || "";
+  }
+  function fingerprintCandidateMatch(run, candidate, diagnostic) {
+    if (!candidate || active(run) || run.status !== "completed" || diagnostic) return "unknown";
+    const candidateNames = fingerprintNameVariants(candidate);
+    if (!candidateNames.size) return "unknown";
+    const modelNames = new Set();
+    for (const value of [run.model, run.modelName]) for (const name of fingerprintNameVariants(value)) modelNames.add(name);
+    if (!modelNames.size) return "unknown";
+    return [...candidateNames].some(name => modelNames.has(name)) ? "same" : "different";
   }
 
   function renderCandyCard(id, view) {
@@ -1068,15 +1163,19 @@ import { createChangelog } from './changelog.mjs';
   function renderFingerprintCard(id, view) {
     const run = runs.get(id), card = cards.get(`${view}:${id}`) || makeFingerprintCard(id, view), info = run.fingerprint || {};
     const diagnostic = failureInfo(run);
+    const candidate = fingerprintCandidate(run), candidateMatch = fingerprintCandidateMatch(run, candidate, diagnostic);
     renderCardHeading(card, run); renderUsage(card.usage, run);
     card.root.dataset.state = run.status;
     const label = active(run) ? run.status === "running" ? "采样中" : "排队中" : info.decision === "partial" ? "部分结果" : info.decision === "scored" ? "已完成" : run.status === "invalid" ? "无法评分" : ({ cancelled: "已取消", error: "检测失败", interrupted: "已中断" })[run.status] || "已完成";
     card.badge.className = `badge ${run.status}`; text(card.badge, diagnostic?.label || label); card.badge.title = diagnostic?.advice || label;
-    text(card.caption, active(run) ? `采样 ${info.completed || 0}/3` : info.prediction ? "最接近的候选" : "检测结果");
-    text(card.prediction, active(run) ? (run.status === "running" ? "正在采样" : "等待采样") : diagnostic?.label || info.prediction || label);
-    card.prediction.dataset.tone = diagnostic?.tone || "muted";
+    text(card.caption, active(run) ? `采样 ${info.completed || 0}/3` : candidate ? "最接近的候选" : "检测结果");
+    text(card.prediction, active(run) ? (run.status === "running" ? "正在采样" : "等待采样") : diagnostic?.label || candidate || label);
+    card.prediction.dataset.tone = diagnostic?.tone || (candidateMatch === "different" ? "warning" : "muted");
     text(card.family, active(run) ? `${info.valid || 0} 条有效回答` : diagnostic?.advice || info.family || "3 次独立采样");
     card.prediction.title = card.prediction.textContent; card.family.title = card.family.textContent;
+    card.root.dataset.candidateMatch = candidateMatch;
+    card.candidateNote.hidden = candidateMatch !== "different";
+    text(card.candidateNote, candidateNoteText); card.candidateNote.title = candidateNoteTitle; card.candidateNote.setAttribute("aria-label", candidateNoteTitle);
     for (const [index, dot] of card.dots.entries()) {
       const sample = info.samples?.[index]; dot.dataset.state = sample?.state || "queued";
       const count = `${sample?.count ?? 0}/${sample?.expectedCount ?? "—"}`;
@@ -1222,6 +1321,8 @@ import { createChangelog } from './changelog.mjs';
     const footer = $("drawer-footer");
     detail.retest = button("复测此条", () => openRetest([run.id], detail.retest));
     detail.retest.hidden = !retestAvailable; footer.append(detail.retest);
+    detail.delete = button("删除此记录", () => deleteRun(detail), "danger");
+    footer.append(detail.delete);
     if (kind === "pelican") {
       detail.preview = { id: run.id, zone: node("div", "preview-zone reading-preview"), width: card.width, height: card.height };
       content.append(detail.preview.zone); previewCards.set(detail.preview.zone, detail.preview);
@@ -1474,8 +1575,7 @@ import { createChangelog } from './changelog.mjs';
     detail.progressView?.update();
     detail.notes?.update({ runId: detail.id, annotation: annotationByRun.get(detail.id), runRevision: annotationLocalRevisions.get(detail.id) || 0 });
     if (detail.protect) { text(detail.protect, annotationByRun.get(detail.id)?.protected ? "解除记录保护" : "保护此记录"); detail.protect.disabled = detail.protectSaving || !annotationsAvailable; detail.protect.setAttribute("aria-pressed", String(Boolean(annotationByRun.get(detail.id)?.protected))); detail.protect.title = annotationByRun.get(detail.id)?.protected ? "此记录已保护，点击解除；保护期间跳过自动和手动清理" : "保护此记录，使其跳过自动和手动清理"; if (annotationsError) text(detail.protectionNote, annotationsError); }
-    detail.retest.disabled = active(run) || creating;
-    detail.retest.title = active(run) ? "测试结束后可按原条件复测" : "读取本条原条件，核对后重新测试";
+    syncResultDetailActions();
     detail.gifButtonUpdate?.();
     for (const [key, tab] of detail.tabs) tab.setAttribute("aria-pressed", String(key === mode));
     renderUsage(detail.usage, run); renderStats(detail, run);
@@ -2037,6 +2137,7 @@ import { createChangelog } from './changelog.mjs';
     $("clear-all").disabled = $("clear-before").disabled = busy;
     $("cleanup-before").disabled = $("choose-date").disabled = cleaning;
     $("cleanup-panel").setAttribute("aria-busy", String(cleaning));
+    syncResultDetailActions();
   }
   async function cleanup(mode) {
     if (cleanupPaused || cleaning || deleting.size) return;

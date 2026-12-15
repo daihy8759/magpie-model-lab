@@ -105,3 +105,10 @@ test("fingerprint trends describe scored results and candidate consistency witho
   assert.equal(trend.rate, 75); assert.equal(trend.valid, 3);
   assert.deepEqual(trend.candidates, [{ name: "候选 A", count: 2 }, { name: "候选 B", count: 1 }]);
 });
+
+test("fingerprint summaries fall back to the candidate model ID when no display name is available", () => {
+  const withModel = summary(fingerprint({ analysis: { decision: "scored", results: [{ model: "reference/a" }] } }));
+  assert.equal(withModel.fingerprint.prediction, "reference/a");
+  const withoutCandidate = summary(fingerprint({ analysis: { decision: "scored", results: [] } }));
+  assert.equal(withoutCandidate.fingerprint.prediction, "");
+});

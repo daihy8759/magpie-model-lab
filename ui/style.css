@@ -290,7 +290,10 @@ details[open] > summary > .chevron, .disclosure-row[aria-expanded="true"] > .che
 .detail-name { margin-bottom: 6px; color: var(--fg); font-size: var(--text-body); white-space: pre-line; overflow-wrap: anywhere; }
 .card-message { position: absolute; z-index: 1; left: 8px; right: 8px; bottom: 8px; max-height: calc(100% - 16px); overflow-y: auto; overflow-x: hidden; padding: 8px; border: 1px solid var(--error); border-radius: 7px; background: var(--error-bg); color: var(--error); font-size: var(--text-small); line-height: 1.55; overflow-wrap: anywhere; }
 .fingerprint-zone { height: 120px; padding: 10px; display: flex; flex-direction: column; justify-content: center; gap: 4px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-soft); overflow: hidden; }
-.fingerprint-caption { color: var(--muted); font-size: var(--text-small); }
+.fingerprint-caption-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.fingerprint-caption { flex: none; color: var(--muted); font-size: var(--text-small); }
+.fingerprint-candidate-note { display: inline-flex; align-items: center; gap: 3px; min-width: 0; padding: 0 5px; overflow: hidden; border: 1px solid var(--warning); border-radius: 999px; background: var(--warning-bg); color: var(--warning); font-size: 10px; font-weight: 600; line-height: 16px; white-space: nowrap; text-overflow: ellipsis; }
+.fingerprint-candidate-note::before { content: "≠"; flex: none; font-weight: 700; }
 .fingerprint-prediction { color: var(--fg); font-size: var(--text-label); font-weight: 600; line-height: 1.5; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .fingerprint-family { color: var(--muted); font-size: var(--text-small); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .sample-dots { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; margin-top: 2px; }
@@ -301,6 +304,8 @@ details[open] > summary > .chevron, .disclosure-row[aria-expanded="true"] > .che
 .sample-dot[data-state="failed"]::before { background: var(--error); }
 .fingerprint-card .card-message { position: static; margin-top: 8px; max-height: 90px; }
 .fingerprint-card[data-state="completed"] .fingerprint-zone { background: var(--accent-soft); }
+.fingerprint-card[data-candidate-match="different"] .fingerprint-zone { border-color: var(--warning); box-shadow: inset 3px 0 0 var(--warning); }
+.fingerprint-card[data-state="completed"][data-candidate-match="different"] .fingerprint-zone { background: var(--warning-bg); }
 .fingerprint-overview { padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-soft); background: color-mix(in srgb, var(--surface-soft), var(--surface) 42%); }
 .fingerprint-ranking { display: grid; gap: 10px; }
 .fingerprint-ranking-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; min-width: 0; }

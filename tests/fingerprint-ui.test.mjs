@@ -1,16 +1,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { uiHarness } from "./ui-harness.mjs";
+import { uiHarness, confirmClick } from "./ui-harness.mjs";
 import { waitFor, FIXTURE_HTML } from "./helpers.mjs";
 
 const animationId = "7301d12e-faf8-4e8e-84bc-294c76c3dd55", fingerprintId = "b4110b18-37f3-42e0-8244-96c073312361";
+const candyId = "d6c5b4a3-2f1e-4d3c-8b7a-909182736455", autoCandyId = "e7d6c5b4-3a2f-4e1d-9c8b-7a6f5e4d3c2b";
+const favoriteId = "f8e7d6c5-b4a3-4f2e-8d1c-0b9a8f7e6d5c", candyPlanId = "a9f8e7d6-c5b4-4a3f-9e2d-1c0b9a8f7e6d";
 const model = { id: "fixture/chat", name: "A very long model name · Fixture", provider: "fixture", providerName: "Fixture", efforts: ["low", "high"] };
 const animation = { id: animationId, batchId: animationId, model: model.id, modelName: model.name, status: "completed", hasHTML: true, createdAt: "2026-11-13T02:00:00Z" };
+const candy = { id: candyId, batchId: candyId, kind: "candy", model: model.id, modelName: model.name, providerName: "Fixture", status: "completed", hasHTML: false,
+  createdAt: "2026-11-13T01:30:00Z", content: "最终答案：21", candy: { version: "shape-choice-v1", expected: 21, answer: 21, verdict: "match" } };
 const fingerprint = { id: fingerprintId, batchId: fingerprintId, kind: "fingerprint", model: model.id, modelName: model.name, providerName: "Fixture", status: "completed", hasHTML: false, createdAt: "2026-11-13T01:00:00Z", revision: 5,
   fingerprint: { completed: 3, valid: 3, samples: [0, 1, 2].map(() => ({ state: "complete", count: 300, expectedCount: 300 })), prediction: "Reference A", family: "Family A", probability: .8, decision: "scored", verified: false } };
-const boot = (runs = []) => ({ version: "0.2.0", models: [model], runs, defaultPrompt: "animation prompt", dataDir: "fixture-dir", batchCleanup: true, batchExport: true, batchCancel: true, fingerprintAvailable: true,
+const boot = (runs = []) => ({ version: "0.2.0", models: [model], runs, defaultPrompt: "animation prompt", dataDir: "fixture-dir", batchCleanup: true, batchExport: true, batchCancel: true, fingerprintAvailable: true, candyAvailable: true,
   bankStatus: { state: "missing", meta: null }, retentionDays: 7 });
-const details = id => id === animationId ? { ...animation, html: FIXTURE_HTML, previewUrl: `preview/${id}?key=fixture`, content: FIXTURE_HTML } : { ...fingerprint,
+const details = id => id === animationId ? { ...animation, html: FIXTURE_HTML, previewUrl: `preview/${id}?key=fixture`, content: FIXTURE_HTML }
+  : id === candyId ? { ...candy, prompt: "糖果题", reasoning: "先数形状，再算总数" } : { ...fingerprint, id,
   analysis: { decision: "scored", prediction: "reference/a", prediction_name: "Reference A", probability: .8, family_prediction_name: "Family A", results: [{ model: "reference/a", display_name: "Reference A", score: 1.3, probability: .8 }] },
   samples: [0, 1, 2].map(() => ({ state: "complete", text: "17, 300, 29", raw_text: "17, 300, 29", count: 300, expected_count: 300, provenance: { verified: false } })), bank: { builtAt: "fixture-bank", sha256: "a".repeat(64), sdkVersion: "0.2.0" } };
 const buttons = (ui, container) => ui.descendants(ui.elements.get(container), "button");
@@ -159,6 +164,273 @@ test("fingerprint details keep an explicit no-probability empty state when candi
   const summary = ui.descendants(drawer).find(item => item.className === "fingerprint-summary");
   assert.ok(summary.textContent.includes("有效样本 1/3"));
   assert.ok(summary.textContent.includes("本次没有库内概率；"));
+});
+
+test("fingerprint detail deletes only the current record and its files after confirmation", async () => {
+  const otherId = "c8b1a1c8-6e1f-4f44-9a6a-9f5f5a5b1234";
+  const other = { ...fingerprint, id: otherId, createdAt: "2026-11-13T01:01:00Z", model: "fixture/responses" };
+  const requests = [];
+  const ui = await uiHarness({ bootstrap: boot([fingerprint, other]), detail: details, cleanup: async body => {
+    requests.push(body);
+    return { removed: [body.runId], skippedActive: 0, skippedProtected: 0, errors: [] };
+  } });
+  await waitFor(() => ui.descendants(ui.elements.get("fingerprint-results"), "article").length === 2);
+  const target = ui.descendants(ui.elements.get("fingerprint-results"), "article").find(item => item.dataset.runId === fingerprintId);
+  assert.ok(target);
+  const disclose = ui.descendants(target, "button").find(item => item.attributes["aria-label"] === "指纹详情");
+  assert.ok(disclose);
+  await disclose.fire("click");
+  const remove = await waitFor(() => buttons(ui, "drawer-footer").find(item => item.textContent === "删除此记录"));
+  assert.equal(remove.disabled, false);
+  assert.equal(remove.title, "只删除当前这条记录及其文件，不影响同批次其他记录");
+  const pending = remove.fire("click");
+  assert.equal(ui.elements.get("confirm-dialog").open, true);
+  assert.equal(ui.elements.get("confirm-title").textContent, "删除这条记录");
+  assert.equal(ui.elements.get("confirm-message").textContent, "只删除当前记录及其文件，不影响同批次其他记录。");
+  assert.equal(ui.elements.get("confirm-accept").textContent, "删除此记录");
+  await ui.elements.get("confirm-accept").fire("click");
+  await pending;
+  assert.deepEqual(requests, [{ mode: "run", runId: fingerprintId }]);
+  assert.equal(ui.elements.get("favorite-drawer").hidden, true);
+  const remaining = ui.descendants(ui.elements.get("fingerprint-results"), "article");
+  assert.deepEqual(remaining.map(item => item.dataset.runId), [otherId]);
+  assert.equal(ui.elements.get("notice").hidden, false);
+  assert.match(ui.elements.get("notice").textContent, /已删除当前记录及文件/);
+});
+
+test("cancelling fingerprint deletion leaves the record untouched", async () => {
+  const calls = [];
+  const ui = await uiHarness({ bootstrap: boot([fingerprint]), detail: details, cleanup: async body => {
+    calls.push(body);
+    return { removed: [], skippedActive: 0, skippedProtected: 0, errors: [] };
+  } });
+  await openFingerprintDrawer(ui);
+  const remove = buttons(ui, "drawer-footer").find(item => item.textContent === "删除此记录");
+  assert.ok(remove);
+  const { completion } = await confirmClick(ui, remove, false);
+  await completion;
+  assert.deepEqual(calls, []);
+  assert.equal(ui.elements.get("favorite-drawer").hidden, false);
+  assert.equal(ui.descendants(ui.elements.get("fingerprint-results"), "article").length, 1);
+  assert.equal(remove.disabled, false);
+});
+
+test("animation, candy, and fingerprint details delete only the selected record", async () => {
+  const cases = [
+    { id: animationId, otherId: "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d", container: "results", tab: "current-tab", label: "源码与详情",
+      record: (id, batchId) => ({ ...animation, id, batchId }),
+      detail: (id, batchId) => ({ ...animation, id, batchId, html: FIXTURE_HTML, previewUrl: `preview/${id}?key=fixture`, content: FIXTURE_HTML }) },
+    { id: candyId, otherId: "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e", container: "candy-results", tab: "candy-tab", label: "糖果详情",
+      record: (id, batchId) => ({ ...candy, id, batchId }),
+      detail: (id, batchId) => ({ ...candy, id, batchId, prompt: "糖果题", reasoning: "先数形状，再算总数" }) },
+    { id: fingerprintId, otherId: "c8b1a1c8-6e1f-4f44-9a6a-9f5f5a5b1234", container: "fingerprint-results", tab: "fingerprint-tab", label: "指纹详情",
+      record: (id, batchId) => ({ ...fingerprint, id, batchId }),
+      detail: (id, batchId) => ({ ...details(id), batchId }) },
+  ];
+  for (const item of cases) {
+    const requests = [], target = item.record(item.id, item.id), other = item.record(item.otherId, item.id);
+    const ui = await uiHarness({ bootstrap: boot([target, other]), detail: id => id === item.id || id === item.otherId ? item.detail(id, item.id) : details(id), cleanup: async body => {
+      requests.push(body);
+      return { removed: [body.runId], skippedActive: 0, skippedProtected: 0, errors: [] };
+    } });
+    if (item.tab !== "current-tab") await ui.elements.get(item.tab).fire("click");
+    const disclose = await waitFor(() => buttons(ui, item.container).find(control => control.attributes["aria-label"] === item.label));
+    await disclose.fire("click");
+    const remove = await waitFor(() => buttons(ui, "drawer-footer").find(control => control.textContent === "删除此记录"));
+    assert.equal(remove.disabled, false, item.label);
+    assert.equal(remove.title, "只删除当前这条记录及其文件，不影响同批次其他记录");
+    const pending = remove.fire("click");
+    assert.equal(ui.elements.get("confirm-title").textContent, "删除这条记录");
+    assert.equal(ui.elements.get("confirm-message").textContent, "只删除当前记录及其文件，不影响同批次其他记录。");
+    await ui.elements.get("confirm-accept").fire("click");
+    await pending;
+    assert.deepEqual(requests, [{ mode: "run", runId: item.id }]);
+    assert.equal(ui.elements.get("favorite-drawer").hidden, true);
+    assert.deepEqual(ui.descendants(ui.elements.get(item.container), "article").map(card => card.dataset.runId), [item.otherId]);
+  }
+});
+
+test("history detail deletes only the selected result from its batch", async () => {
+  const otherId = "c8b1a1c8-6e1f-4f44-9a6a-9f5f5a5b1234";
+  const other = { ...fingerprint, id: otherId, batchId: fingerprintId, createdAt: "2026-11-13T01:01:00Z", model: "fixture/responses" };
+  const requests = [];
+  const ui = await uiHarness({ bootstrap: boot([fingerprint, other]), detail: details, search: "?view=history", cleanup: async body => {
+    requests.push(body);
+    return { removed: [body.runId], skippedActive: 0, skippedProtected: 0, errors: [] };
+  } });
+  const rows = () => ui.descendants(ui.elements.get("history-list"), "button").filter(item => item.className === "history-row");
+  await waitFor(() => rows().length === 1);
+  await rows()[0].fire("click");
+  const disclose = await waitFor(() => buttons(ui, "history-results").find(item => item.attributes["aria-label"] === "指纹详情"));
+  await disclose.fire("click");
+  const remove = await waitFor(() => buttons(ui, "drawer-footer").find(item => item.textContent === "删除此记录"));
+  const pending = remove.fire("click");
+  await ui.elements.get("confirm-accept").fire("click");
+  await pending;
+  assert.deepEqual(requests, [{ mode: "run", runId: fingerprintId }]);
+  assert.equal(ui.elements.get("favorite-drawer").hidden, true);
+  assert.equal(ui.elements.get("history-count").textContent, "1 批");
+  assert.deepEqual(ui.descendants(ui.elements.get("history-results"), "article").map(card => card.dataset.runId), [otherId]);
+});
+
+test("an automatic candy result opened from favorites deletes only that recorded result", async () => {
+  const favorite = { id: favoriteId, modelId: model.id, modelName: model.name, provider: "fixture", providerName: "Fixture", available: true,
+    effort: "", maxTokens: 32000, prompt: "糖果题", concurrency: { candy: 3, fingerprint: 3, pelican: 2 }, fingerprint: { api: "auto", strict: false, serviceTier: "default", account: "" } };
+  const plan = { id: candyPlanId, revision: 1, favoriteIds: [favorite.id], kinds: ["candy"], enabled: true, name: "糖果", mode: "times", times: ["08:00"], days: [0, 1, 2, 3, 4, 5, 6],
+    timeZone: "Asia/Shanghai", today: { date: "2026-11-13", slots: [{ key: "slot-0", label: "08:00", at: "2026-11-13T00:00:00Z", state: "started" }] } };
+  const automatic = { ...candy, id: autoCandyId, batchId: autoCandyId, source: "automatic", favoriteId, scheduledAt: "2026-11-13T00:00:00Z",
+    plans: [{ id: plan.id, triggerKey: "slot-0" }] };
+  const requests = [];
+  const ui = await uiHarness({ bootstrap: { ...boot([automatic]), favoritesAvailable: true, favorites: { favorites: [favorite], plans: [plan], enabled: true, concurrency: 3 } },
+    detail: id => ({ ...automatic, id, content: "最终答案：21", prompt: "糖果题" }), cleanup: async body => {
+      requests.push(body);
+      return { removed: [body.runId], skippedActive: 0, skippedProtected: 0, errors: [] };
+    } });
+  await waitFor(() => ui.descendants(ui.elements.get("model-list"), "input").length);
+  await ui.elements.get("favorites-tab").fire("click");
+  const bar = await waitFor(() => ui.descendants(ui.elements.get("favorite-candy-grid"), "button").find(item => item.className.includes("candy-bar")));
+  await bar.fire("click");
+  const remove = await waitFor(() => buttons(ui, "drawer-footer").find(item => item.textContent === "删除此记录"));
+  const pending = remove.fire("click");
+  await ui.elements.get("confirm-accept").fire("click");
+  await pending;
+  assert.deepEqual(requests, [{ mode: "run", runId: autoCandyId }]);
+  assert.equal(ui.elements.get("favorite-drawer").hidden, true);
+  assert.match(ui.elements.get("notice").textContent, /已删除当前记录及文件/);
+});
+
+test("fingerprint delete is disabled when cleanup is paused or the capability is unavailable", async () => {
+  for (const [patch, title] of [[{ cleanupPaused: true }, "清理已暂停"], [{ batchCleanup: false }, "重新开启插件后可删除单条记录"]]) {
+    const ui = await uiHarness({ bootstrap: { ...boot([fingerprint]), ...patch }, detail: details });
+    await openFingerprintDrawer(ui);
+    const remove = buttons(ui, "drawer-footer").find(item => item.textContent === "删除此记录");
+    assert.ok(remove);
+    assert.equal(remove.disabled, true, title);
+    assert.equal(remove.title, title);
+  }
+});
+
+test("fingerprint delete is disabled for active records", async () => {
+  const running = { ...fingerprint, status: "running" };
+  const ui = await uiHarness({ bootstrap: boot([running]), detail: id => ({ ...details(id), status: "running" }) });
+  const drawer = await openFingerprintDrawer(ui);
+  await waitFor(() => ui.descendants(drawer).some(item => item.textContent.includes("17, 300, 29")));
+  const remove = buttons(ui, "drawer-footer").find(item => item.textContent === "删除此记录");
+  assert.ok(remove);
+  assert.equal(remove.disabled, true);
+  assert.equal(remove.title, "测试结束后可删除这条记录");
+});
+
+test("fingerprint delete is disabled during bulk cleanup and restored afterward", async t => {
+  let release;
+  const ui = await uiHarness({ bootstrap: boot([fingerprint]), detail: details, cleanup: () => new Promise(resolve => {
+    release = () => resolve({ removed: [], skippedActive: 0, skippedProtected: 0, errors: [] });
+  }) });
+  t.after(() => release?.());
+  await openFingerprintDrawer(ui);
+  const remove = buttons(ui, "drawer-footer").find(item => item.textContent === "删除此记录");
+  assert.ok(remove);
+  const { completion } = await confirmClick(ui, ui.elements.get("clear-all"));
+  await waitFor(() => remove.disabled);
+  assert.equal(remove.title, "正在清理记录…");
+  release();
+  await completion;
+  await waitFor(() => !remove.disabled);
+  assert.equal(remove.title, "只删除当前这条记录及其文件，不影响同批次其他记录");
+});
+
+test("fingerprint delete is disabled while another batch deletion is running", async t => {
+  const otherId = "c8b1a1c8-6e1f-4f44-9a6a-9f5f5a5b1234";
+  const other = { ...fingerprint, id: otherId, batchId: otherId, createdAt: "2026-11-13T01:01:00Z", model: "fixture/responses" };
+  let release;
+  const calls = [];
+  const ui = await uiHarness({ bootstrap: boot([fingerprint, other]), detail: id => id === fingerprintId ? details(id) : { ...details(id), id: otherId, batchId: otherId }, search: "?view=history", cleanup: body => {
+    calls.push(body);
+    return new Promise(resolve => { release = () => resolve({ removed: [body.batchId], skippedActive: 0, skippedProtected: 0, errors: [] }); });
+  } });
+  t.after(() => release?.());
+  const rows = () => ui.descendants(ui.elements.get("history-list"), "button").filter(item => item.className === "history-row");
+  await waitFor(() => rows().length === 2);
+  await rows().find(row => row.parent.dataset.batchId === fingerprintId).fire("click");
+  const disclose = await waitFor(() => ui.descendants(ui.elements.get("history-results"), "button").find(item => item.attributes["aria-label"] === "指纹详情"));
+  await disclose.fire("click");
+  const remove = await waitFor(() => buttons(ui, "drawer-footer").find(item => item.textContent === "删除此记录"));
+  const batchDelete = ui.descendants(ui.elements.get("history-list"), "button").find(item => item.className === "history-delete" && item.parent.parent.dataset.batchId === otherId);
+  assert.ok(batchDelete);
+  const { completion } = await confirmClick(ui, batchDelete);
+  await waitFor(() => remove.disabled);
+  assert.equal(remove.title, "正在删除记录…");
+  release();
+  await completion;
+  await waitFor(() => !remove.disabled);
+  assert.deepEqual(calls, [{ mode: "batch", batchId: otherId }]);
+  assert.equal(ui.elements.get("favorite-drawer").hidden, false);
+});
+
+test("fingerprint delete disables itself while running and closes the drawer only after success", async t => {
+  let release;
+  const reply = new Promise(resolve => { release = () => resolve({ removed: [fingerprintId], skippedActive: 0, skippedProtected: 0, errors: [] }); });
+  t.after(release);
+  const ui = await uiHarness({ bootstrap: boot([fingerprint]), detail: details, cleanup: () => reply });
+  await openFingerprintDrawer(ui);
+  const remove = buttons(ui, "drawer-footer").find(item => item.textContent === "删除此记录");
+  assert.ok(remove);
+  const pending = remove.fire("click");
+  await ui.elements.get("confirm-accept").fire("click");
+  await waitFor(() => remove.disabled);
+  assert.equal(remove.textContent, "删除中…");
+  assert.equal(remove.attributes["aria-busy"], "true");
+  assert.equal(remove.title, "正在删除这条记录…");
+  assert.equal(ui.elements.get("drawer-status").hidden, false);
+  assert.match(ui.elements.get("drawer-status").textContent, /正在删除当前记录和文件/);
+  assert.equal(ui.elements.get("favorite-drawer").hidden, false);
+  release();
+  await pending;
+  assert.equal(ui.elements.get("favorite-drawer").hidden, true);
+  assert.equal(ui.descendants(ui.elements.get("fingerprint-results"), "article").length, 0);
+});
+
+test("fingerprint delete keeps the drawer and record visible when protection skips cleanup", async () => {
+  const ui = await uiHarness({ bootstrap: boot([fingerprint]), detail: details,
+    cleanup: async () => ({ removed: [], skippedActive: 0, skippedProtected: 1, errors: [] }) });
+  await openFingerprintDrawer(ui);
+  const remove = buttons(ui, "drawer-footer").find(item => item.textContent === "删除此记录");
+  assert.ok(remove);
+  const pending = remove.fire("click");
+  await ui.elements.get("confirm-accept").fire("click");
+  await pending;
+  assert.equal(ui.elements.get("favorite-drawer").hidden, false);
+  assert.equal(ui.descendants(ui.elements.get("fingerprint-results"), "article").length, 1);
+  const status = ui.elements.get("drawer-status");
+  assert.equal(status.hidden, false);
+  assert.match(status.textContent, /受保护/);
+  assert.equal(status.dataset.tone, "note");
+  assert.equal(ui.elements.get("notice").textContent.includes("已删除"), false);
+  assert.equal(remove.disabled, false);
+  assert.equal(remove.textContent, "删除此记录");
+});
+
+test("fingerprint delete reports failures without closing the drawer or removing the card", async () => {
+  for (const [cleanup, expected] of [
+    [async () => ({ removed: [], skippedActive: 0, skippedProtected: 0, errors: [{ id: fingerprintId, error: "磁盘只读" }] }), "磁盘只读"],
+    [async () => { throw new Error("服务不可用"); }, "服务不可用"],
+  ]) {
+    const ui = await uiHarness({ bootstrap: boot([fingerprint]), detail: details, cleanup });
+    await openFingerprintDrawer(ui);
+    const remove = buttons(ui, "drawer-footer").find(item => item.textContent === "删除此记录");
+    assert.ok(remove);
+    const pending = remove.fire("click");
+    await ui.elements.get("confirm-accept").fire("click");
+    await pending;
+    assert.equal(ui.elements.get("favorite-drawer").hidden, false);
+    assert.equal(ui.descendants(ui.elements.get("fingerprint-results"), "article").length, 1);
+    const status = ui.elements.get("drawer-status");
+    assert.equal(status.hidden, false);
+    assert.equal(status.dataset.tone, "error");
+    assert.match(status.textContent, /删除失败/);
+    assert.ok(status.textContent.includes(expected));
+    assert.equal(remove.disabled, false);
+  }
 });
 
 test("each mode preserves its concurrency while history disables generation", async () => {
