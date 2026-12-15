@@ -1078,7 +1078,7 @@ import { createChangelog } from './changelog.mjs';
     cards.set(`${view}:${id}`, card); $(views[view].results).append(root); return card;
   }
 
-  const candidateNoteText = "参考库候选 · 名称不同";
+  const candidateNoteText = "名称不同";
   const candidateNoteTitle = "最接近的参考库候选与本次受测模型名称不同；这只是名称差异，候选仅供参考库比较，不代表身份鉴定。";
   function comparableFingerprintName(value) {
     return value.normalize("NFKC").trim().toLowerCase().replace(/(?:\s*[·|•]\s*)[^·|•]*$/u, " ").replace(/[^\p{L}\p{N}]+/gu, " ").trim();

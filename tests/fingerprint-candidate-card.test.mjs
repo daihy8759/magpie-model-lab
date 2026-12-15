@@ -30,7 +30,7 @@ test("fingerprint cards mark a different reference candidate and clear the mark 
   const note = part(ui, card, "fingerprint-candidate-note"), prediction = part(ui, card, "fingerprint-prediction");
   assert.equal(card.dataset.candidateMatch, "different");
   assert.equal(note.hidden, false);
-  assert.equal(note.textContent, "参考库候选 · 名称不同");
+  assert.equal(note.textContent, "名称不同");
   assert.equal(note.title, noteTitle);
   assert.match(note.getAttribute("aria-label"), /不代表身份鉴定/);
   assert.equal(prediction.dataset.tone, "warning");
