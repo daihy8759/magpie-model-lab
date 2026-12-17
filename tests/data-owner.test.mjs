@@ -4,6 +4,8 @@ import { readFile, writeFile, mkdir, symlink, access, readdir, unlink, rmdir } f
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
+import { createServer, Server as HttpServer } from "node:http";
+import { hostname } from "node:os";
 import { acquireDataOwner } from "../lib/data-owner.mjs";
 import { startServer } from "../lib/server.mjs";
 import { temporary, fakeGateway, startTestServer, waitFor } from "./helpers.mjs";
@@ -49,6 +51,14 @@ test("a missing data directory below a linked ancestor is refused before creatin
   await assert.rejects(() => access(join(external, "must-not-exist")), error => error.code === "ENOENT");
 });
 
+async function freePort() {
+  const server = createServer();
+  await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+  const { port } = server.address();
+  await new Promise(resolve => server.close(resolve));
+  return port;
+}
+
 async function abandonedOwner(dir, { legacy = false } = {}) {
   const moduleURL = new URL("../lib/data-owner.mjs", import.meta.url).href;
   const script = legacy ? `
@@ -85,6 +95,83 @@ test("migrates a dead legacy owner but refuses a live legacy writer", async t =>
   await writeFile(join(dir, ".data-owner", "owner.json"), live);
   await assert.rejects(() => acquireDataOwner(dir), error => error.status === 503);
   assert.equal(await readFile(join(dir, ".data-owner", "owner.json"), "utf8"), live);
+});
+
+test("a live owner reports EOWNERACTIVE with its port and persists the port in its marker", async t => {
+  const dir = await temporary(t), owner = await acquireDataOwner(dir, { port: 45678 });
+  t.after(() => owner.release());
+  assert.equal(JSON.parse(await readFile(join(dir, ".data-owner", "owner.json"), "utf8")).port, 45678);
+  await assert.rejects(() => acquireDataOwner(dir), error =>
+    error.status === 503 && error.code === "EOWNERACTIVE" && error.ownerPort === 45678);
+});
+
+test("an invalid port is neither persisted nor reported on a live conflict", async t => {
+  const dir = await temporary(t), owner = await acquireDataOwner(dir, { port: 70000 });
+  t.after(() => owner.release());
+  assert.equal(JSON.parse(await readFile(join(dir, ".data-owner", "owner.json"), "utf8")).port, undefined);
+  await assert.rejects(() => acquireDataOwner(dir), error =>
+    error.status === 503 && error.code === "EOWNERACTIVE" && error.ownerPort === undefined);
+});
+
+test("a live legacy marker without a port reports EOWNERACTIVE with no port", { skip: process.platform === "win32" }, async t => {
+  const dir = await temporary(t), marker = join(dir, ".data-owner"), path = join(marker, "owner.json");
+  await mkdir(marker);
+  const live = JSON.stringify({ token: randomUUID(), pid: process.pid, startedAt: "2020-01-01T00:00:00.000Z" });
+  await writeFile(path, live);
+  await assert.rejects(() => acquireDataOwner(dir), error =>
+    error.status === 503 && error.code === "EOWNERACTIVE" && error.ownerPort === undefined);
+  assert.equal(await readFile(path, "utf8"), live);
+});
+
+test("a corrupted marker is refused without an owner code", async t => {
+  const dir = await temporary(t), marker = join(dir, ".data-owner"), path = join(marker, "owner.json");
+  await mkdir(marker); await writeFile(path, "{broken");
+  await assert.rejects(() => acquireDataOwner(dir), error =>
+    error.status === 503 && error.code === undefined && !("ownerPort" in error));
+  assert.equal(await readFile(path, "utf8"), "{broken");
+});
+
+test("a marker from another hostname is refused without an owner code", { skip: process.platform === "win32" }, async t => {
+  const dir = await temporary(t), marker = join(dir, ".data-owner"), path = join(marker, "owner.json");
+  await mkdir(marker);
+  const foreign = JSON.stringify({ token: randomUUID(), pid: process.pid, startedAt: "2020-01-01T00:00:00.000Z",
+    lease: "local-process-v1", hostname: `${hostname()}-remote`, port: 45678 });
+  await writeFile(path, foreign);
+  await assert.rejects(() => acquireDataOwner(dir), error =>
+    error.status === 503 && error.code === undefined && !("ownerPort" in error) && error.message.includes("其他主机"));
+  assert.equal(await readFile(path, "utf8"), foreign);
+});
+
+test("a server on the owner's recorded port retries until the previous marker is released", async t => {
+  const dir = await temporary(t), port = await freePort();
+  const owner = await acquireDataOwner(dir, { port });
+  // Release only after the server has bound the same port; startServer waits for readiness, so schedule first.
+  const releasing = new Promise(resolve => setTimeout(resolve, 250)).then(() => owner.release());
+  const started = Date.now();
+  const service = await startServer({ port, dataDir: dir });
+  try {
+    assert.ok(Date.now() - started >= 200, "the server should have retried instead of failing at once");
+    await releasing;
+    assert.equal(await service.ready, port);
+  } finally {
+    await service.close(); await owner.release();
+  }
+});
+
+test("closing a server releases its marker before freeing the TCP port", async t => {
+  const dir = await temporary(t), port = await freePort(), marker = join(dir, ".data-owner", "owner.json");
+  const service = await startServer({ port, dataDir: dir }); await service.ready;
+  const original = HttpServer.prototype.close;
+  let markerAtClose;
+  HttpServer.prototype.close = async function (...args) {
+    try { await access(marker); markerAtClose = true; } catch { markerAtClose = false; }
+    return original.apply(this, args);
+  };
+  try { await service.close(); } finally { HttpServer.prototype.close = original; }
+  assert.equal(markerAtClose, false);
+  const restarted = await startServer({ port, dataDir: dir }); assert.equal(await restarted.ready, port);
+  await restarted.close();
+  await (await acquireDataOwner(dir)).release();
 });
 
 test("concurrent stale-lock recovery leaves exactly one live owner and one intact archive", async t => {

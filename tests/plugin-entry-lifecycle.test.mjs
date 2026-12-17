@@ -2,9 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
-import { readFile, access } from "node:fs/promises";
+import { readFile, access, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { acquireDataOwner } from "../lib/data-owner.mjs";
+import { startServer } from "../lib/server.mjs";
 import { fakeGateway, temporary, waitFor } from "./helpers.mjs";
 
 async function availablePort() {
@@ -81,4 +82,51 @@ for (const hostPendingMs of [0, 2500]) test(hostPendingMs
   assert.equal(saved.status, "interrupted"); assert.equal(saved.content, "partial fixture reply"); assert.equal(saved.progress.phase, "ended");
   const restored = JSON.parse(await readFile(join(dataDir, ".settings", "state.json"), "utf8"));
   assert.equal(restored.manual.pelican.timeoutMs, 1800000); assert.equal(upstream.seen.requests.length, 1);
+});
+
+function pluginEntry(dir, port) {
+  const entry = new URL("../index.mjs", import.meta.url).href;
+  const parent = spawn(process.execPath, ["--input-type=module", "-e", `
+    const plugin = (await import(${JSON.stringify(entry)})).default;
+    try { await plugin.server({ directory: process.argv[1] }, { port: Number(process.argv[2]) }); console.log("fixture entry settled"); }
+    catch (error) { console.log("fixture entry failed: " + error.message); }
+  `, dir, String(port)], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
+    env: { ...process.env, MAGPIE_ADDR: "http://127.0.0.1:9/", MAGPIE_PELICAN_BANK_SOURCE: "" } });
+  const state = { output: "", errors: "" };
+  parent.stdout.on("data", bytes => { state.output += bytes; });
+  parent.stderr.on("data", bytes => { state.errors += bytes; });
+  state.exited = new Promise(resolve => parent.once("exit", resolve));
+  return { parent: parent, state: state };
+}
+
+test("an ephemeral-port entry defers to the live owner instead of failing", { timeout: 20000 }, async t => {
+  const dir = await temporary(t), dataDir = join(dir, "magpie-pelican-bench", "runs");
+  const first = await startServer({ port: await availablePort(), dataDir });
+  t.after(() => first.close());
+  const firstPort = await first.ready;
+  const runPath = join(dataDir, "fixture-run", "run.json"), runBytes = '{"status":"completed","content":"kept"}';
+  await mkdir(join(dataDir, "fixture-run"), { recursive: true }); await writeFile(runPath, runBytes);
+  const markerPath = join(dataDir, ".data-owner", "owner.json"), marker = await readFile(markerPath, "utf8");
+  const { parent, state } = pluginEntry(dir, await availablePort());
+  t.after(async () => { parent.stdin.end(); await Promise.race([state.exited, new Promise(resolve => setTimeout(resolve, 2000))]); if (parent.exitCode === null) parent.kill(); });
+  await waitFor(() => state.output.includes("fixture entry settled"), 15000);
+  assert.equal(await state.exited, 0, state.errors);
+  assert.match(state.output, /active owner already running/);
+  assert.doesNotMatch(state.errors, /EOWNERACTIVE|后台已退出|Error|\bat [a-z]/i);
+  assert.equal(await readFile(runPath, "utf8"), runBytes);
+  assert.equal(await readFile(markerPath, "utf8"), marker);
+  assert.equal((await fetch(`http://127.0.0.1:${firstPort}/`)).status, 200);
+  await assert.rejects(acquireDataOwner(dataDir), error => error.code === "EOWNERACTIVE" && error.ownerPort === firstPort);
+});
+
+test("a corrupted owner marker still fails the plugin entry loudly", { timeout: 20000 }, async t => {
+  const dir = await temporary(t), dataDir = join(dir, "magpie-pelican-bench", "runs");
+  await mkdir(join(dataDir, ".data-owner"), { recursive: true }); await writeFile(join(dataDir, ".data-owner", "owner.json"), "{broken");
+  const { parent, state } = pluginEntry(dir, await availablePort());
+  t.after(async () => { parent.stdin.end(); await Promise.race([state.exited, new Promise(resolve => setTimeout(resolve, 2000))]); if (parent.exitCode === null) parent.kill(); });
+  await waitFor(() => state.output.includes("fixture entry failed"), 15000);
+  assert.match(state.output, /模型实验室后台已退出（1）/);
+  assert.match(state.errors, /写入所有权标记损坏/);
+  assert.doesNotMatch(state.output, /active owner/);
+  assert.equal(await readFile(join(dataDir, ".data-owner", "owner.json"), "utf8"), "{broken");
 });

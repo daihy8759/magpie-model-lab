@@ -75,6 +75,37 @@ test("008: a child exit before readiness closes its input and allows a fresh ent
   await plugin.server({}, { port: 54321 }); assert.equal(children.length, 2);
 });
 
+test("008: an active-owner notice without a newline resolves the entry on close and clears the child", async () => {
+  const children = [];
+  const { plugin, messages } = await entryFixture(() => {
+    const child = childFixture(); children.push(child);
+    queueMicrotask(() => {
+      if (children.length === 1) {
+        child.stdout.write("Model Lab active owner");
+        child.exitCode = 0; child.stdout.end(); child.emit("exit", 0); child.emit("close", 0);
+      } else child.stdout.write("Model Lab http://127.0.0.1:54321/\n");
+    });
+    return child;
+  });
+  assert.equal(typeof await plugin.server({}, { port: 54321 }), "object");
+  assert.equal(messages.filter(message => /active owner already running/.test(message)).length, 1);
+  assert.equal(messages.some(message => /后台已退出|Error/.test(message)), false);
+  await plugin.server({}, { port: 54321 }); assert.equal(children.length, 2);
+});
+
+test("008: a child close after readiness does not reject the resolved entry and releases its cache", async () => {
+  const children = [];
+  const { plugin } = await entryFixture(() => {
+    const child = childFixture(); children.push(child);
+    queueMicrotask(() => child.stdout.write("Model Lab http://127.0.0.1:54321/\n"));
+    return child;
+  });
+  await plugin.server({}, { port: 54321 });
+  children[0].exitCode = 0; children[0].emit("exit", 0); children[0].emit("close", 0);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  await plugin.server({}, { port: 54321 }); assert.equal(children.length, 2);
+});
+
 test("009: damaged favorites retain their bytes, disable writes and automatic tests, and leave healthy history and manual tests available", async t => {
   const dir = await temporary(t), store = new RunStore(dir); await store.init();
   const run = await store.save({ id: randomUUID(), kind: "candy", model: "fixture/one", status: "completed", createdAt: new Date().toISOString(),

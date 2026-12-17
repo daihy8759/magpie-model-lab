@@ -45,7 +45,8 @@ try {
     import { parseArgs } from "node:util";
     import { startServer } from ${JSON.stringify(pathToFileURL(join(source, "lib", "server.mjs")).href)};
     const { values } = parseArgs({ options: {
-      port: { type: "string" }, "data-dir": { type: "string" }, "bank-source": { type: "string" }, "parent-stdin": { type: "boolean" }
+      port: { type: "string" }, "data-dir": { type: "string" }, "bank-source": { type: "string" }, "parent-stdin": { type: "boolean" },
+      "allow-active-owner": { type: "boolean" }
     } });
     const pending = startServer({ port: Number(values.port), dataDir: values["data-dir"], bankSource: values["bank-source"] });
     let closing;

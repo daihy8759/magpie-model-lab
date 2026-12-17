@@ -10,6 +10,7 @@ export default {
       const port = Number(options?.port || 3489);
       const config = input.directory || input.worktree;
       const args = [fileURLToPath(new URL("./serve.mjs", import.meta.url)), "--port", String(port), "--parent-stdin"];
+      args.push("--allow-active-owner");
       if (config) args.push("--data-dir", join(config, "magpie-pelican-bench", "runs"));
       if (options?.bankSource) args.push("--bank-source", options.bankSource);
       // Magpie exits its host on stdin EOF without calling a plugin disposal hook.
@@ -37,17 +38,30 @@ export default {
       }
       const pending = new Promise((resolve, reject) => {
         let buffer = "";
+        let settled = false;
+        const settle = (fn, value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeout);
+          fn(value);
+        };
         // Cover the service's 30-second port handoff plus local history recovery.
-        const timeout = setTimeout(() => { child.stdin.end(); reject(new Error("模型实验室后台启动未确认")); }, 45000);
-        child.once("error", error => { clearTimeout(timeout); reject(error); });
-        child.once("exit", code => { clearTimeout(timeout); reject(new Error(`模型实验室后台已退出（${code}）`)); });
-        child.stdout.on("data", bytes => {
-          buffer += bytes.toString("utf8");
+        const timeout = setTimeout(() => { child.stdin.end(); settle(reject, new Error("模型实验室后台启动未确认")); }, 45000);
+        const consume = () => {
           let end;
           while ((end = buffer.indexOf("\n")) >= 0) {
             const line = buffer.slice(0, end).trim(); buffer = buffer.slice(end + 1);
-            if (/^Model Lab http:\/\/127\.0\.0\.1:\d+\/$/.test(line)) { clearTimeout(timeout); console.log(`[pelican-bench] ready on 127.0.0.1:${port}`); resolve(child); }
+            if (/^Model Lab http:\/\/127\.0\.0\.1:\d+\/$/.test(line)) { console.log(`[pelican-bench] ready on 127.0.0.1:${port}`); settle(resolve, child); }
+            // A live owner already serves this data directory; the duplicate service exited cleanly.
+            else if (/^Model Lab active owner$/.test(line)) { console.log("[pelican-bench] active owner already running; skipped duplicate service"); settle(resolve, null); }
           }
+        };
+        child.once("error", error => settle(reject, error));
+        // "close" fires only after stdout is drained, so the final lines are still parsed before failing.
+        child.once("close", code => { if (buffer.trim()) buffer += "\n"; consume(); settle(reject, new Error(`模型实验室后台已退出（${code}）`)); });
+        child.stdout.on("data", bytes => {
+          buffer += bytes.toString("utf8");
+          consume();
           buffer = buffer.slice(-16384);
         });
       });
